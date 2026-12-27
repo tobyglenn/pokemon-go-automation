@@ -387,7 +387,10 @@ class ManagedJob:
                 try:
                     if self._log_writer is None:
                         self.log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                        fd = os.open(self.log_path, os.O_APPEND | os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                        if os.name == "nt" and self.log_path.is_symlink():
+                            raise OSError("Refusing a linked job log")
+                        flags = os.O_BINARY if os.name == "nt" else os.O_NOFOLLOW
+                        fd = os.open(self.log_path, os.O_APPEND | os.O_WRONLY | os.O_CREAT | flags, 0o600)
                         self._log_writer = os.fdopen(fd, "ab")
                     self._log_writer.write(data)
                     self._log_writer.flush()
@@ -999,6 +1002,8 @@ class BridgeState:
 
         module = ".".join(Path(script).with_suffix("").parts)
         cmd = [sys.executable, "-u", "-m", module, *clean_args]
+        if os.name == "nt":
+            cmd[1:1] = ["-X", "utf8", "-B"]
 
         job_id = uuid.uuid4().hex[:12]
         log_path = self.jobs_storage_dir / f"{job_id}.log"
@@ -1025,7 +1030,8 @@ class BridgeState:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
+                start_new_session=os.name != "nt",
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except (OSError, ValueError):
             with contextlib.suppress(OSError):
