@@ -30,8 +30,11 @@ class Fixture {
 }
 '@ | Set-Content -Encoding ascii "$work/Fixture.cs"
 New-Item -ItemType Directory "$pkg/platform-tools" | Out-Null
-& $csc /nologo "/out:$pkg/platform-tools/adb.exe" "$work/Fixture.cs"
+Push-Location -LiteralPath $work
+& $csc /nologo /out:adb.exe Fixture.cs
+Pop-Location
 if ($LASTEXITCODE) { throw "Synthetic device build failed" }
+Copy-Item "$work/adb.exe" "$pkg/platform-tools/adb.exe"
 & ./windows/build.ps1 -PackageDirectory $pkg
 Set-Location (Split-Path $PSScriptRoot)
 python windows/test_package.py $pkg
