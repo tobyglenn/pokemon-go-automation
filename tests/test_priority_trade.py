@@ -884,8 +884,12 @@ class GoPlusIPhoneWaitTests(unittest.TestCase):
                 mock.patch.object(ios_wda_cleanup, "display_backlight", return_value=True), \
                 mock.patch.object(ios_wda_cleanup, "device_requires_unlock", return_value=False), \
                 mock.patch.object(ios_wda_cleanup, "wda_profile_valid_for", return_value=True, create=True), \
-                mock.patch.object(ios_wda_cleanup.time, "sleep") as pause, \
+                mock.patch.object(ios_wda_cleanup, "stop_wda_runner") as stop_runner, \
+                mock.patch.object(ios_wda_cleanup, "time") as clock, \
                 contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaises(Exception):
+            clock.monotonic.return_value = 0.0
+            clock.sleep.side_effect = AssertionError("Unexpected retry")
+            with self.assertRaisesRegex(RuntimeError, "xcodebuild failed with code 65"):
                 ios_wda_cleanup.connect_with_retry(fail, udid="u", name="SE", interval=45.0)
-        pause.assert_not_called()
+        stop_runner.assert_called_once_with("u")
+        clock.sleep.assert_not_called()
