@@ -1,0 +1,18 @@
+name: Windows desktop preview
+on:
+  push:
+    branches: ['release/desktop-setup']
+    paths: ['windows/Capture.cs','windows/capture.ps1','.github/workflows/preview.yml']
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: ./windows/capture.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-preview
+          path: windows/out/Windows.png
