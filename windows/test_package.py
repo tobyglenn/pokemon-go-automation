@@ -2,11 +2,26 @@
 import json
 import os
 from pathlib import Path
+import socketserver
+import threading
 import subprocess
 import sys
 import time
 from urllib.request import Request, urlopen
 
+class DeviceList(socketserver.StreamRequestHandler):
+    # Starter checks the ADB server as well as the CLI. Accept discovery only.
+    def handle(self):
+        self.connection.settimeout(5)
+        size = int(self.rfile.read(4), 16)
+        if self.rfile.read(size) == b"host:devices":
+            body = b"EXAMPLEOne\tdevice\nEXAMPLETwo\tdevice\n"
+            self.wfile.write(b"OKAY%04x" % len(body) + body)
+
+
+# Isolated build runners only. Never stop or replace an existing ADB service.
+server = socketserver.ThreadingTCPServer(("127.0.0.1", 5037), DeviceList)
+threading.Thread(target=server.serve_forever, daemon=True).start()
 root = Path(sys.argv[1]).resolve()
 env = dict(os.environ, LOCALAPPDATA=str(root.parent / "Test Profile"))
 child = subprocess.Popen([str(root / "runtime/python.exe"), "-B", "host.py"], cwd=root, env=env,
@@ -38,5 +53,7 @@ try:
         assert report["job"]["returncode"] == 0, report["job"]["status"]
         assert all(n in report["text"] for n in selected)
 finally:
+    server.shutdown()
+    server.server_close()
     child.stdin.close()
     assert child.wait(timeout=20) == 0

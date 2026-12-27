@@ -41,7 +41,8 @@ def devices(output):
             errors.append("Unlock the phone and allow USB debugging.")
         elif state == "offline":
             errors.append("An Android phone is offline. Reconnect the cable.")
-        if state != "device" or not re.fullmatch(r"[A-Za-z0-9_.:-]+", serial):
+        if (state != "device" or not re.fullmatch(r"[A-Za-z0-9_.-]+", serial)
+                or serial.startswith("emulator-") or "._adb-tls-" in serial):
             continue
         model = next((x[6:] for x in fields[2:] if x.startswith("model:")), "Android")
         name = re.sub("[^A-Za-z0-9_]", "_", model)[:36] + "-" + hashlib.sha256(serial.encode()).hexdigest()[:10]

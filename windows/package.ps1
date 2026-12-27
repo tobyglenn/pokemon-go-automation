@@ -16,8 +16,6 @@ python -m pip install --no-compile --disable-pip-version-check --target "$runtim
 if ($LASTEXITCODE) { throw "Dependency installation failed" }
 & "$runtime/python.exe" -B -c "from sources import starter, host_bridge, windows_ocr; print('Host imports OK')"
 if ($LASTEXITCODE) { throw "Packaged imports failed" }
-& ./windows/build.ps1 -PackageDirectory $pkg
-Set-Location (Split-Path $PSScriptRoot)
 $csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 @'
 using System;
@@ -34,6 +32,8 @@ class Fixture {
 New-Item -ItemType Directory "$pkg/platform-tools" | Out-Null
 & $csc /nologo "/out:$pkg/platform-tools/adb.exe" "$work/Fixture.cs"
 if ($LASTEXITCODE) { throw "Synthetic device build failed" }
+& ./windows/build.ps1 -PackageDirectory $pkg
+Set-Location (Split-Path $PSScriptRoot)
 python windows/test_package.py $pkg
 if ($LASTEXITCODE) { throw "Packaged worker tests failed" }
 Remove-Item "$pkg/platform-tools/adb.exe"
