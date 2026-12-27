@@ -192,7 +192,7 @@ async def dismiss_ios_return(phone):
 @asynccontextmanager
 async def _ios_pasteboard_turn():
     """Universal Clipboard is shared across iPhones, even on different Macs."""
-    import fcntl
+    from . import file_lock as fcntl
 
     path = config_paths.state_dir() / "storage-favorites" / "ios-pasteboard.lock"
     path.parent.mkdir(parents=True, exist_ok=True)

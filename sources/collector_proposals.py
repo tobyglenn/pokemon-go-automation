@@ -134,7 +134,7 @@ def cached_pair_present(state, pair, fleet, snapshot):
 
 async def prepare_favorite_pairs(cfg, fleet, machines, owners, names, shots):
     """Explicit setup only: check caps, badges and special allowances before preparing a reciprocal quote."""
-    import fcntl
+    from . import file_lock as fcntl
     import json
     from datetime import datetime
     from . import config_paths, ender_inventory as inv, lucky_raid_offers, raid_offer_scan

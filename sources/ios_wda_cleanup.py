@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
-import fcntl
+from . import file_lock as fcntl
 import json
 import os
+from .process_liveness import check_pid
 import signal
 import subprocess
 import time
@@ -62,7 +63,7 @@ def find_host_wda_pids(processes: str, udid: str) -> list[int]:
 
 def process_alive(pid: int) -> bool:
     try:
-        os.kill(pid, 0)
+        check_pid(pid)
     except ProcessLookupError:
         return False
     return True

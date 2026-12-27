@@ -9,7 +9,7 @@ The repository contains the automation code and example configuration. Your phon
 [Download PoGO Fleet from GitHub Releases](https://github.com/tobyglenn/pokemon-go-automation/releases). Open the dashboard, check the connected phones and review a Starter plan before running a workflow.
 
 - **[Mac app](../macos/README.md)** · Apple Silicon, macOS 14 or later. The disk image includes Python and the workflows. Set up Android Platform Tools or the iPhone toolchain separately.
-- **[Windows companion](../windows/README.md)** · Windows 10 or 11 with .NET Framework 4.8. Connect to a running Mac host to plan and run selected routines, read logs and stop jobs. The phones stay on the Mac. Use a trusted private network because the default bridge uses unencrypted HTTP.
+- **[Windows host](../windows/README.md)** · Windows 10 or 11 x64 with .NET Framework 4.8. Connect Android phones directly to the PC, install Android Platform Tools, and run Starter or individual steps locally.
 
 ## Start with a workflow
 

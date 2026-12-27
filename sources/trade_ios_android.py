@@ -13,7 +13,7 @@ import argparse
 import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass
-import fcntl
+from . import file_lock as fcntl
 import io
 import json
 from pathlib import Path

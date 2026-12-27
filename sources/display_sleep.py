@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import contextmanager
-import fcntl
+from . import file_lock as fcntl
 import json
 import os
 from pathlib import Path

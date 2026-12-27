@@ -19,13 +19,14 @@ from __future__ import annotations
 import argparse
 import codecs
 import contextlib
-import fcntl
+from . import file_lock as fcntl
 import hashlib
 import heapq
 import hmac
 import json
 import math
 import os
+from .process_liveness import check_pid
 import re
 import secrets
 import shutil
@@ -711,7 +712,7 @@ class BridgeState:
             active = self.has_active_work()
             if self._parent_pid > 1:
                 try:
-                    os.kill(self._parent_pid, 0)
+                    check_pid(self._parent_pid)
                     self._idle_since = None
                     return False
                 except PermissionError:

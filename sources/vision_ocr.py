@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apple Vision OCR with bounding boxes, for Android and iOS screenshots alike.
+"""Apple Vision and Windows OCR with bounding boxes, for Android and iOS screenshots alike.
 
 `sources/inventory_scanner_ios.py` already proved Vision reads Pokémon GO
 screenshots, but its helper printed bare text lines with no coordinates, which is
@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -190,6 +191,14 @@ def ensure_helper(force: bool = False) -> Path:
 
 def ocr(image: Image.Image, *, timeout: float = 60.0) -> list[TextBox]:
     """Recognise every line in `image` and return boxes in its pixel space."""
+    if sys.platform == "win32":
+        from . import windows_ocr
+
+        try:
+            rows = windows_ocr.recognize(image, timeout=timeout)
+        except RuntimeError as exc:
+            raise VisionOcrError(str(exc)) from exc
+        return [TextBox(row.text, row.x, row.y, row.width, row.height) for row in rows]
     helper = ensure_helper()
     rgb = image if image.mode == "RGB" else image.convert("RGB")
     with tempfile.TemporaryDirectory() as workspace:

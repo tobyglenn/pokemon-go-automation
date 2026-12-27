@@ -1,24 +1,32 @@
-name: Windows companion
+name: Windows host
 on:
   push:
     branches: [main, 'release/**']
-    paths: ['windows/**', '.github/workflows/windows.yml']
+    paths: ['windows/**', 'sources/**', 'macos/tools/stage-workflows.py', '.github/workflows/windows.yml']
   pull_request:
-    paths: ['windows/**', '.github/workflows/windows.yml']
+    paths: ['windows/**', 'sources/**', '.github/workflows/windows.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Test bridge, compile desktop app and check window startup
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build portable host and test USB discovery, plans and OCR
         shell: powershell
-        run: ./windows/build.ps1
+        run: ./windows/package.ps1
+      - name: Windows lock and process tests
+        run: |
+          python -m pip install .[ios] -r windows/ocr-requirements.txt
+          python -m unittest tests.test_windows_host_compat tests.test_windows_ocr
       - uses: actions/upload-artifact@v4
         with:
           name: PoGOFleet-Windows
-          path: windows/out/PoGOFleet.exe
+          path: windows/out/PoGO-Fleet-Windows-x64.zip
           if-no-files-found: error

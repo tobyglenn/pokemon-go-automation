@@ -40,6 +40,7 @@ import asyncio
 from contextlib import ExitStack
 import math
 import os
+from .process_liveness import check_pid
 import re
 import unicodedata
 import sys
@@ -4447,7 +4448,7 @@ def live_runs() -> list[int]:
     for entry in entries:
         try:
             pid = int(entry.name)
-            os.kill(pid, 0)
+            check_pid(pid)
         except (ValueError, ProcessLookupError):
             entry.unlink(missing_ok=True)
             continue

@@ -1,5 +1,8 @@
 using System;
 using System.Net.Http;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -9,6 +12,7 @@ namespace PoGoFleet {
     public sealed class Phone {
         public string name { get; set; }
         public string platform { get; set; }
+        public string connection_state { get; set; }
         public bool connected { get; set; }
         public bool busy { get; set; }
         public bool enabled { get; set; }
@@ -16,6 +20,7 @@ namespace PoGoFleet {
         public bool unregistered { get; set; }
         public string State {
             get {
+                if (connection_state == "unauthorized") return "Allow USB debugging";
                 if (!connected) return "Offline";
                 if (unregistered) return "Unregistered";
                 if (!enabled) return "Disabled";
@@ -41,25 +46,20 @@ namespace PoGoFleet {
         public string[] probe_errors { get; set; }
     }
     public sealed class Reply {
+        public string error { get; set; }
         public Job job { get; set; }
         public string text { get; set; }
         public long next_offset { get; set; }
     }
     internal sealed class Bridge : IDisposable {
-        internal static readonly string[] Steps = { "buddy", "gifts", "goplus", "battle", "gym", "gbl" };
+        internal static readonly string[] Steps = {
+            "starter", "goplus", "buddy", "battle", "mega", "gym", "bag", "research", "gifts", "gbl", "buddy-again"
+        };
         private readonly HttpClient http;
-        internal static Uri Endpoint(string address) {
-            Uri uri;
-            if (!Uri.TryCreate(address.Trim(), UriKind.Absolute, out uri) ||
-                !(uri.Scheme == "https" || uri.Scheme == "http") || uri.AbsolutePath != "/" ||
-                uri.Query != "" || uri.Fragment != "" || uri.UserInfo != "" || uri.Port < 1)
-                throw new ArgumentException("Enter the bridge URL with scheme and port, without a path.");
-            return uri;
-        }
-        internal Bridge(string address, string token, HttpMessageHandler handler = null) {
-            Uri endpoint = Endpoint(address);
-            if (!Regex.IsMatch(token, @"\A[!-~][ -~]{14,}[!-~]\z"))
-                throw new ArgumentException("Paste the fleet token copied from the host.");
+        internal Bridge(int port, string token, HttpMessageHandler handler = null) {
+            if (port < 1 || port > 65535 || !Regex.IsMatch(token ?? "", @"\A[!-~]{16,}\z"))
+                throw new ArgumentException("The local host returned invalid startup information.");
+            Uri endpoint = new Uri("http://127.0.0.1:" + port + "/");
             http = new HttpClient(handler ?? new HttpClientHandler {
                 AllowAutoRedirect = false, UseCookies = false, UseProxy = false
             }) {
@@ -78,10 +78,12 @@ namespace PoGoFleet {
             using (var request = new HttpRequestMessage(payload == null ? HttpMethod.Get : HttpMethod.Post, path)) {
                 if (payload != null) request.Content = new StringContent(json.Serialize(payload), Encoding.UTF8, "application/json");
                 using (var response = await http.SendAsync(request).ConfigureAwait(false)) {
-                    if (!response.IsSuccessStatusCode)
-                        throw new InvalidOperationException("Host returned HTTP " + (int)response.StatusCode +
-                            ". Check the address, token and host status.");
-                    return json.Deserialize<T>(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+                    string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    if (!response.IsSuccessStatusCode) {
+                        var reply = json.Deserialize<Reply>(body);
+                        throw new InvalidOperationException(reply.error ?? ("Local host returned HTTP " + (int)response.StatusCode));
+                    }
+                    return json.Deserialize<T>(body);
                 }
             }
         }
@@ -92,16 +94,74 @@ namespace PoGoFleet {
         internal Task<Reply> Stop(string id) {
             return Request<Reply>(JobPath(id) + "/stop", new { force = false });
         }
-        internal Task<Reply> Start(Phone phone, string step, bool plan) {
-            if (phone == null || !phone.Ready || Array.IndexOf(Steps, step) < 0)
-                throw new ArgumentException("Select an available registered phone and workflow.");
-            var args = new System.Collections.Generic.List<string> { "--no-late-join", "--devices", phone.name, "--only", step, "--no-sleep" };
+        internal Task<Reply> Start(Phone[] phones, string step, bool plan) {
+            if (phones == null || phones.Length == 0 || phones.Any(p => p == null || !p.Ready) ||
+                Array.IndexOf(Steps, step) < 0)
+                throw new ArgumentException("Select available phones and a workflow.");
+            string[] names = phones.Select(p => p.name).ToArray();
+            if (names.Distinct().Count() != names.Length)
+                throw new ArgumentException("Device names must be unique.");
+            var args = new System.Collections.Generic.List<string> { "--no-late-join", "--devices" };
+            args.AddRange(names);
+            // Starter normally includes the paired special trade. The desktop host
+            // can auto-register USB phones without configuring trading partners.
+            if (step == "starter") args.AddRange(new [] { "--skip", "special" });
+            else args.AddRange(new [] { "--only", step });
+            args.Add("--no-sleep");
             if (plan) args.Add("--plan");
             return Request<Reply>("v1/jobs", new {
                 script = "starter.py", args = args, scope = "local",
-                target_devices = new[] { phone.name }, title = (plan ? "Plan " : "Run ") + step + " / " + phone.name
+                target_devices = names, title = (plan ? "Plan " : "Run ") + step + " / " + String.Join(", ", names)
             });
         }
         public void Dispose() { http.Dispose(); }
+    }
+
+    public sealed class Startup {
+        public int port { get; set; }
+        public string token { get; set; }
+    }
+
+    // The host monitors stdin. Its lifetime belongs to this instance only.
+    internal sealed class LocalHost : IDisposable {
+        Process process;
+        public Bridge Client { get; private set; }
+        public bool Running { get { return process != null && !process.HasExited; } }
+        public async Task Connect() {
+            string dir = AppDomain.CurrentDomain.BaseDirectory;
+            string python = Path.Combine(dir, "runtime", "python.exe");
+            if (!File.Exists(python) || !File.Exists(Path.Combine(dir, "host.py")))
+                throw new InvalidOperationException("Extract the complete PoGO Fleet package before launching. runtime and host.py must be beside the app.");
+            var info = new ProcessStartInfo(python, "-B host.py") {
+                WorkingDirectory = dir, UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            info.EnvironmentVariables["PYTHONUTF8"] = "1";
+            process = Process.Start(info);
+            string error = null;
+            process.ErrorDataReceived += (s, e) => {
+                if (!String.IsNullOrWhiteSpace(e.Data)) error = e.Data;
+            };
+            process.BeginErrorReadLine();
+            var line = process.StandardOutput.ReadLineAsync();
+            if (await Task.WhenAny(line, Task.Delay(30000)).ConfigureAwait(false) != line)
+                throw new InvalidOperationException("Local host startup timed out. Check your installation and retry.");
+            var json = await line.ConfigureAwait(false);
+            if (String.IsNullOrWhiteSpace(json))
+                throw new InvalidOperationException("Local host stopped during startup. " + (error ?? "Check the installation."));
+            var ready = new JavaScriptSerializer().Deserialize<Startup>(json);
+            Client = new Bridge(ready.port, ready.token);
+        }
+        public bool Shutdown() {
+            if (Client != null) { Client.Dispose(); Client = null; }
+            if (process == null) return true;
+            using (var child = process) {
+                process = null;
+                try { child.StandardInput.Close(); } catch (IOException) { }
+                if (!child.WaitForExit(12000)) return false;
+                return child.ExitCode == 0;
+            }
+        }
+        public void Dispose() { Shutdown(); }
     }
 }

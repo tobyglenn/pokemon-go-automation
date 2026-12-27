@@ -4,7 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime
-import fcntl
+from . import file_lock as fcntl
 import json
 import os
 from pathlib import Path

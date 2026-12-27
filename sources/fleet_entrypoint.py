@@ -545,7 +545,10 @@ def run_all_machines(script_name: str, arguments: Sequence[str]) -> int:
     except BaseException:
         for process in processes.values():
             if process.poll() is None:
-                process.send_signal(signal.SIGINT)
+                if os.name == "nt":
+                    process.terminate()
+                else:
+                    process.send_signal(signal.SIGINT)
         for process in processes.values():
             try:
                 process.wait(timeout=15)

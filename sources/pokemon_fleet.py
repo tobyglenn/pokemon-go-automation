@@ -13,7 +13,7 @@ import argparse
 import asyncio
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-import fcntl
+from . import file_lock as fcntl
 import json
 import os
 from pathlib import Path
@@ -37,7 +37,8 @@ from . import config_paths, ios_attached_devices, starter_ios_session
 
 SOURCE_DIR = Path(__file__).resolve().parent
 ROOT = SOURCE_DIR.parent
-LOCK_DIR = Path("/tmp/pokemon-go-fleet")
+LOCK_DIR = (Path(tempfile.gettempdir()) / "pokemon-go-fleet"
+            if os.name == "nt" else Path("/tmp/pokemon-go-fleet"))
 ARTIFACT_ROOT = config_paths.state_dir()
 FLEET_DIAGNOSTICS_DIR = ARTIFACT_ROOT / "fleet" / "diagnostics"
 BATTLE_CALIBRATION_DIR = ARTIFACT_ROOT / "battle-calibration"
@@ -426,6 +427,8 @@ def default_adb_binary() -> str:
     platform-tools binary sitting next to this file is the one the automation
     itself uses, so connectivity checks have to ask the same one.
     """
+    if sys.platform == "win32":
+        return _windows_adb_binary()
     local = ROOT / "adb"
     if local.exists():
         return str(local)
@@ -436,8 +439,26 @@ def default_adb_binary() -> str:
     return found if found else "adb"
 
 
+def _windows_adb_binary() -> str:
+    """Prefer the host's selected SDK. Also find Android Studio's default install."""
+    selected = shutil.which("adb.exe")
+    if selected:
+        return selected
+    roots = [Path(os.environ[key]) for key in ("ANDROID_HOME", "ANDROID_SDK_ROOT")
+             if os.environ.get(key)]
+    if os.environ.get("LOCALAPPDATA"):
+        roots.append(Path(os.environ["LOCALAPPDATA"]) / "Android" / "Sdk")
+    for root in roots:
+        candidate = root / "platform-tools" / "adb.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return "adb.exe"
+
+
 def adb_states_or_raise(adb_binary: str | None = None) -> dict[str, str]:
     """Every serial adb can see, or ProbeError if adb could not be asked."""
+    if sys.platform == "win32" and adb_binary == "adb":
+        adb_binary = None
     binary = adb_binary or default_adb_binary()
     try:
         result = subprocess.run(
@@ -518,7 +539,7 @@ def ios_connected_udids_or_raise() -> set[str]:
     through all three used to return an empty set, which reads as "no iPhones
     are plugged in" -- the same lie the adb path told.
     """
-    if _usb_excludes_iphones():
+    if sys.platform == "win32" or _usb_excludes_iphones():
         return set()
     try:
         with tempfile.TemporaryDirectory(prefix="pokemon-fleet-devices-") as directory:
@@ -923,6 +944,8 @@ def lock_name(spec: DeviceSpec) -> str:
 
 def process_command(pid: int) -> str:
     """The holder's command line, or "" when it cannot be read."""
+    if sys.platform == "win32":
+        return ""
     try:
         listing = subprocess.run(
             ["/bin/ps", "-o", "command=", "-p", str(pid)],
@@ -996,6 +1019,9 @@ def acquire_device_locks(
             # Each step also holds the public lock, so a child finishing after
             # its parent exits still excludes a competing standalone command.
             if reserve_for is not None:
+                if os.name == "nt":
+                    # LockFileEx does not convert locks. Ownership is rechecked below.
+                    fcntl.flock(public, fcntl.LOCK_UN)
                 _lock(public, fcntl.LOCK_SH, spec)
             owner = step_dir or reserve_for
             if owner is not None:
@@ -1024,7 +1050,10 @@ async def stop_child(label: str, process: Any) -> None:
 
     print(f"[{label}] stopping automation...", flush=True)
     try:
-        process.send_signal(signal.SIGINT)
+        if os.name == "nt":
+            process.terminate()
+        else:
+            process.send_signal(signal.SIGINT)
     except ProcessLookupError:
         return
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small macOS Vision OCR bridge for GBL menu and opponent recognition."""
+"""Local macOS Vision and Windows OCR bridge for GBL menu and opponent recognition."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import select
 import subprocess
+import sys
 import tempfile
 import threading
 from typing import Iterable, Sequence
@@ -324,6 +325,17 @@ def recognize(image: Image.Image, crop: tuple[int, int, int, int] | None = None)
     if crop is not None:
         left, top, right, bottom = crop
         source = source.crop((left, top, right, bottom))
+    if sys.platform == "win32":
+        from . import windows_ocr
+
+        try:
+            rows = windows_ocr.recognize(source, timeout=OCR_FIRST_LINE_TIMEOUT)
+        except RuntimeError as exc:
+            raise VisionOCRError(str(exc)) from exc
+        # Windows provides no confidence value. Use the neutral midpoint,
+        # so checks demanding high-confidence reads cannot silently pass.
+        return [OCRBox(row.text, 0.5, left + row.x, top + row.y, row.width, row.height)
+                for row in rows]
     with tempfile.NamedTemporaryFile(suffix=".png") as handle:
         source.save(handle.name, format="PNG", compress_level=1)
         output = _recognize_file(handle.name)

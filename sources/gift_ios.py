@@ -10,7 +10,7 @@ iPhone SE viewport is 375x667 points while screenshots are 750x1334.
 from __future__ import annotations
 
 import argparse
-import fcntl
+from . import file_lock as fcntl
 import io
 import os
 import sys

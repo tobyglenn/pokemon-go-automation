@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+from .process_liveness import check_pid
 import signal
 import sys
 import threading
@@ -80,7 +81,7 @@ def supervisor_gone(pid_text: str = "", *, alive: Callable[[int], bool] | None =
 
 def _pid_alive(pid: int) -> bool:
     try:
-        os.kill(pid, 0)
+        check_pid(pid)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -164,7 +165,11 @@ def count_attached(adb_binary: str | None = None) -> int:
 
 def _stop_this_run(reason: str) -> None:
     print(f"[watchdog] {reason}; stopping this run", file=sys.stderr, flush=True)
-    os.kill(os.getpid(), signal.SIGINT)
+    if os.name == "nt":
+        import _thread
+        _thread.interrupt_main()
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
     # A script that ignores the interrupt still has to let go of the phones.
     time.sleep(30.0)
     print("[watchdog] interrupt ignored; terminating", file=sys.stderr, flush=True)
