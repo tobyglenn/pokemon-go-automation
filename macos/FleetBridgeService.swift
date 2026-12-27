@@ -559,6 +559,7 @@ final class FleetBridgeService: Sendable {
             "/usr/sbin",
             "/sbin",
             env["PATH"] ?? "",
+            stateDir.appendingPathComponent("android-sdk/platform-tools").path,
         ].filter { !$0.isEmpty }
         env["PATH"] = pathParts.joined(separator: ":")
         env["POGO_CONFIG_DIR"] = configDir.path

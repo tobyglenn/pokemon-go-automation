@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 import threading
@@ -27,6 +26,18 @@ def configure():
     paths = [ROOT / "platform-tools", DATA.parent / "Android" / "Sdk" / "platform-tools"]
     os.environ["PATH"] = os.pathsep.join([*(str(p) for p in paths if (p / "adb.exe").is_file()),
                                          os.environ.get("PATH", "")])
+    resolve_adb()
+
+
+def resolve_adb():
+    from sources.platform_tools import find_adb
+    adb = find_adb()
+    if adb:
+        # Workers launched after in-app installation inherit the managed path.
+        paths = os.environ.get("PATH", "").split(os.pathsep)
+        if str(adb.parent) not in paths:
+            os.environ["PATH"] = os.pathsep.join([str(adb.parent), *paths])
+    return adb
 
 
 def devices(output):
@@ -80,15 +91,16 @@ def main():
         def _scan_devices(self):
             snap = self._initial_snapshot()
             snap["updated_at"] = time.time()
-            adb = shutil.which(pokemon_fleet.default_adb_binary())
+            adb = resolve_adb()
+            snap["adb_missing"] = adb is None
             if not adb:
-                snap["probe_errors"] = ["Install Android Platform Tools and restart PoGO Fleet."]
+                snap["probe_errors"] = ["Open USB setup to install Google Android Platform Tools."]
                 return snap
             result = subprocess.run([adb, "devices", "-l"], capture_output=True, text=True,
                                     timeout=10, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             found, errors = devices(result.stdout)
             save_profiles(found)
-            snap.update(adb_ready=True, adb_path=adb, probe_errors=errors)
+            snap.update(adb_ready=True, adb_path=str(adb), probe_errors=errors)
             if not found:
                 return snap
             profiles = pokemon_fleet.load_fleet(FLEET)
@@ -135,7 +147,7 @@ def main():
             return job
 
     token = secrets.token_urlsafe(32)
-    state = LocalHost(token=token, port=0, host_version="1.0.1")
+    state = LocalHost(token=token, port=0, host_version="1.0.2")
     state.ai_backend = "off"
     with hb.PoGOBridgeServer(("127.0.0.1", 0), state) as server:
         state.port = server.server_port

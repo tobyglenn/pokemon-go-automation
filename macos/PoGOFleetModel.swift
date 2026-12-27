@@ -203,6 +203,50 @@ final class PoGOFleetModel: ObservableObject {
         }
     }
 
+    @Published private(set) var installingAndroidTools = false
+
+    func downloadAndroidTools() {
+        guard !installingAndroidTools else { return }
+        installingAndroidTools = true
+        let python = service.pythonExecutable(in: checkoutPath)
+        let folder = checkoutPath
+        let state = service.stateDir.path
+        let config = service.configDir.path
+        Task {
+            defer { installingAndroidTools = false }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    let task = Process()
+                    task.executableURL = URL(fileURLWithPath: python)
+                    task.currentDirectoryURL = URL(fileURLWithPath: folder)
+                    task.arguments = ["-B", "-s", "-c", "from sources.platform_tools import ensure_adb; ensure_adb()"]
+                    var environment = ProcessInfo.processInfo.environment
+                    for key in ["PYTHONPATH", "PYTHONHOME", "PYTHONSAFEPATH", "VIRTUAL_ENV"] {
+                        environment.removeValue(forKey: key)
+                    }
+                    environment["POGO_STATE_DIR"] = state
+                    environment["POGO_CONFIG_DIR"] = config
+                    task.environment = environment
+                    task.standardInput = FileHandle.nullDevice
+                    task.standardOutput = FileHandle.nullDevice
+                    task.standardError = FileHandle.nullDevice
+                    try task.run()
+                    task.waitUntilExit()
+                    guard task.terminationStatus == 0 else {
+                        throw NSError(domain: "PoGOFleet", code: 1, userInfo: [
+                            NSLocalizedDescriptionKey: "Android tools could not be downloaded or verified. Check your connection and try again."
+                        ])
+                    }
+                }.value
+                errorBanner = ""
+                notice = "Android tools ready. Connect your phone and allow USB debugging."
+                refreshNow()
+            } catch {
+                errorBanner = error.localizedDescription
+            }
+        }
+    }
+
     func refreshNow() {
         guard !refreshing, bridgeRunning, !changingSettings else { return }
         refreshing = true

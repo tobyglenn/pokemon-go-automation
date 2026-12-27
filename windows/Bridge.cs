@@ -43,6 +43,7 @@ namespace PoGoFleet {
         public string machine { get; set; }
         public Phone[] devices { get; set; }
         public Job[] jobs { get; set; }
+        public bool adb_missing { get; set; }
         public string[] probe_errors { get; set; }
     }
     public sealed class Reply {
@@ -87,6 +88,7 @@ namespace PoGoFleet {
                 }
             }
         }
+        internal Task<Snapshot> Rescan() { return Request<Snapshot>("v1/refresh", new { sync = true }); }
         internal Task<Snapshot> Status() { return Request<Snapshot>("v1/status"); }
         internal Task<Reply> Log(string id, long offset) {
             return Request<Reply>(JobPath(id) + "/log?offset=" + offset);
@@ -127,6 +129,25 @@ namespace PoGoFleet {
         Process process;
         public Bridge Client { get; private set; }
         public bool Running { get { return process != null && !process.HasExited; } }
+        internal static async Task InstallTools() {
+            string dir = AppDomain.CurrentDomain.BaseDirectory;
+            var info = new ProcessStartInfo(Path.Combine(dir, "runtime", "python.exe"),
+                "-B -c \"import host; host.configure(); from sources.platform_tools import ensure_adb; ensure_adb()\"") {
+                WorkingDirectory = dir, UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardError = true
+            };
+            using (var tool = Process.Start(info)) {
+                var errors = tool.StandardError.ReadToEndAsync();
+                if (!await Task.Run(() => tool.WaitForExit(120000))) {
+                    tool.Kill();
+                    throw new InvalidOperationException("Download timed out. Retry in USB setup.");
+                }
+                if (tool.ExitCode != 0) {
+                    var lines = (await errors).Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    throw new InvalidOperationException("Platform Tools setup failed. Retry in USB setup. " + lines.LastOrDefault());
+                }
+            }
+        }
         public async Task Connect() {
             string dir = AppDomain.CurrentDomain.BaseDirectory;
             string python = Path.Combine(dir, "runtime", "python.exe");

@@ -1,11 +1,12 @@
 using System;
 using System.Drawing;
 using System.Linq;
+using System.IO;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("PoGO Fleet Host")]
-[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.2.0")]
 namespace PoGoFleet {
     sealed class Fleet : Form {
         readonly CheckBox all = new CheckBox { Text = "All available phones", AutoSize = true, Padding = new Padding(0, 5, 0, 0) };
@@ -79,11 +80,7 @@ namespace PoGoFleet {
                 "Gifts", "GO Battle League", "Second buddy round"
             });
             workflow.SelectedIndex = 0;
-            setup.Click += (s,e) => MessageBox.Show(this,
-                "1. Install Android SDK Platform Tools. Extract platform-tools beside PoGOFleet.exe or install via Android Studio in %LOCALAPPDATA%\\Android\\Sdk\\platform-tools. You can also add the folder containing adb.exe to PATH and restart the app.\n\n" +
-                "2. Enable USB debugging in Android Developer options. Use a data cable, unlock the phone and accept the USB debugging prompt.\n\n" +
-                "3. Open the game on the map. Select a phone or check All available phones, then click Plan and review the output.",
-                "USB setup");
+            setup.Click += async (s,e) => await Execute(() => SetupUsb(true));
             all.CheckedChanged += (s,e) => { phones.Enabled = !all.Checked; Buttons(); };
             refresh.Click += async (s,e) => await Execute(Connect);
             Shown += async (s,e) => await Execute(Connect);
@@ -125,7 +122,7 @@ namespace PoGoFleet {
         }
         void Buttons() {
             var job = Selected<Job>(jobs);
-            refresh.Enabled = !busy;
+            refresh.Enabled = setup.Enabled = !busy;
             plan.Enabled = run.Enabled = !busy && online && Targets().Length > 0;
             stop.Enabled = !busy && online && job != null && job.status == "running";
         }
@@ -148,7 +145,33 @@ namespace PoGoFleet {
             return MessageBox.Show(this, message, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2) == DialogResult.Yes;
         }
-        async Task Connect() {
+        bool OfferDownload() {
+            const string terms = "https://developer.android.com/studio/terms";
+            using (var dialog = new Form { Text = "Set up Android USB", StartPosition = FormStartPosition.CenterParent,
+                    AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FormBorderStyle = FormBorderStyle.FixedDialog,
+                    MaximizeBox = false, MinimizeBox = false, Font = Font, Padding = new Padding(14) }) {
+                var body = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+                var license = new LinkLabel { AutoSize = true, Text = "Read the Android SDK License Agreement" };
+                license.LinkClicked += (s,e) => {
+                    try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(terms) { UseShellExecute = true }); }
+                    catch { MessageBox.Show(dialog, "Open this address in a browser:\n" + terms); }
+                };
+                body.Controls.Add(Caption("PoGO Fleet needs ADB to find Android phones.\nDownload Google's Platform Tools for this Windows account?"));
+                body.Controls.Add(license);
+                body.Controls.Add(Caption("By choosing Accept and download, you agree to the Android SDK license.\nYou can install the tools manually or return to USB setup later."));
+                var accept = ActionButton("Accept and download");
+                var cancel = ActionButton("Not now");
+                accept.DialogResult = DialogResult.OK;
+                cancel.DialogResult = DialogResult.Cancel;
+                dialog.CancelButton = cancel;
+                dialog.AcceptButton = cancel;
+                body.Controls.Add(Row(cancel, accept));
+                dialog.Controls.Add(body);
+                return dialog.ShowDialog(this) == DialogResult.OK;
+            }
+        }
+        Task Connect() { return SetupUsb(false); }
+        async Task SetupUsb(bool manual) {
             if (host == null || !host.Running || bridge == null) {
                 timer.Stop();
                 if (host != null) host.Dispose();
@@ -159,7 +182,24 @@ namespace PoGoFleet {
             }
             if (IsDisposed) return;
             timer.Start();
+            var scan = await bridge.Rescan();
+            var marker = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "PoGO Fleet", "usb-setup-shown");
+            if (scan.adb_missing && (manual || !File.Exists(marker))) {
+                bool consent = OfferDownload();
+                File.WriteAllText(marker, "shown");
+                if (consent) {
+                    status.Text = "Downloading and verifying Android Platform Tools...";
+                    await LocalHost.InstallTools();
+                    await bridge.Rescan();
+                }
+            }
             await Poll();
+            if (manual) MessageBox.Show(this,
+                "Enable USB debugging in Developer options, connect a data cable and accept the prompt on the unlocked phone.\n\n" +
+                "For manual setup, put platform-tools beside PoGOFleet.exe or add the folder containing adb.exe to PATH and restart the app.\n\n" +
+                "Open the game on the map, select a phone and click Plan.",
+                "USB setup");
         }
         // Reuse rows when data is unchanged so polling preserves selection and scrolling.
         static void UpdateRow(ListView view, int index, string key, object value, params string[] fields) {

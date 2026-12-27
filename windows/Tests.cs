@@ -12,7 +12,7 @@ namespace PoGoFleet {
             if (req.RequestUri.Host != "127.0.0.1") throw new Exception("Only local access allowed");
             Path = req.RequestUri.PathAndQuery;
             Body = req.Content == null ? "" : await req.Content.ReadAsStringAsync();
-            string json = Path == "/v1/status"
+            string json = Path == "/v1/refresh" ? "{\"adb_missing\":true}" : Path == "/v1/status"
                 ? "{\"machine\":\"host\",\"devices\":[{\"name\":\"example\",\"enabled\":true,\"connected\":true}],\"jobs\":[]}"
                 : "{\"job\":{\"id\":\"abcdef123456\"},\"text\":\"done\",\"next_offset\":12}";
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) };
@@ -31,6 +31,7 @@ namespace PoGoFleet {
             Reject(() => Bridge.JobPath("../other"));
             var mock = new Fixture();
             using (var client = new Bridge(8795, "fixture-value-only", mock)) {
+                Assert(client.Rescan().Result.adb_missing && mock.Path == "/v1/refresh");
                 var device = client.Status().Result.devices[0];
                 Assert(device.Ready);
                 Assert(!new Phone { name = "all", enabled = true, connected = true }.Ready);

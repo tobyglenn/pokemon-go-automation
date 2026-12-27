@@ -347,7 +347,7 @@ struct ControlRoomPage: View {
             ) {
                 VStack(alignment: .trailing, spacing: 8) {
                     HStack(spacing: 8) {
-                        heroStatPill(value: "\(onlineCount)", label: "Macs", color: PoGOTheme.pokeStopBlue)
+                        heroStatPill(value: "\(onlineCount)", label: onlineCount == 1 ? "Mac" : "Macs", color: PoGOTheme.pokeStopBlue)
                         heroStatPill(value: "\(model.connectedDevices.count)", label: "Phones", color: PoGOTheme.mapMint)
                         heroStatPill(value: "\(model.activeRunningJobs.count)", label: "Running", color: PoGOTheme.luckyGold)
                     }
@@ -370,6 +370,21 @@ struct ControlRoomPage: View {
                 }
             }
 
+            if model.localStatus?.adbReady == false {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Connect an Android phone").font(.headline)
+                    Text("PoGO Fleet can download and verify Google’s Android Platform Tools for this Mac. After installation, unlock your phone and allow USB debugging.")
+                    HStack {
+                        Link("Android SDK license", destination: URL(string: "https://developer.android.com/studio/terms")!)
+                        Spacer()
+                        Button(model.installingAndroidTools ? "Installing…" : "Accept license and install Android tools") {
+                            model.downloadAndroidTools()
+                        }
+                        .disabled(model.installingAndroidTools || model.changingSettings)
+                        .buttonStyle(.borderedProminent)
+                    }
+                }.padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            }
             fleetComputersCard
             connectedDevicesCard
             quickLaunchCard
