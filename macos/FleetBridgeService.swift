@@ -256,6 +256,30 @@ final class FleetBridgeService: Sendable {
         SHA256.hash(data: Data(token.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
     }
 
+    var phoneProfilesURL: URL { configDir.appendingPathComponent("pokemon-fleet.yaml") }
+
+    func createFirstProfiles(_ phones: [DeviceSnapshot]) throws {
+        guard !phones.isEmpty, phones.allSatisfy({
+            $0.platform == "android" && $0.connected && $0.unregistered && !$0.busy &&
+            !$0.identifier.isEmpty && !$0.identifier.contains(":") && !$0.identifier.hasPrefix("emulator-")
+        }) else { throw BridgeError("Connect and authorize Android phones first.") }
+        var devices = [String: Any]()
+        for phone in phones {
+            let model = phone.model.replacingOccurrences(of: "[^A-Za-z0-9]+", with: "-", options: .regularExpression)
+            let name = (model.isEmpty ? "Android" : model) + "-" + Self.tokenHint(phone.identifier).prefix(8)
+            guard devices[name] == nil else { throw BridgeError("Duplicate phone. Scan again.") }
+            let operations = Dictionary(uniqueKeysWithValues: ["gifts","berries","gbl","battle","raidscan"].map { ($0, [String:String]()) })
+            devices[name] = ["platform":"android", "enabled":true, "serial":phone.identifier, "operations":operations] as [String:Any]
+        }
+        let data = try JSONSerialization.data(withJSONObject: ["version":1, "devices":devices], options:[.prettyPrinted,.sortedKeys])
+        let temp = configDir.appendingPathComponent(".new-phones-" + UUID().uuidString)
+        try data.write(to: temp, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at:temp) }
+        try FileManager.default.setAttributes([.posixPermissions:0o600], ofItemAtPath:temp.path)
+        // Atomic create only. Never replace an operator's existing fleet.
+        try FileManager.default.linkItem(at:temp, to:phoneProfilesURL)
+    }
+
     var bridgeConfigURL: URL { configDir.appendingPathComponent("fleet-bridge.json") }
     var bridgeLogURL: URL { stateDir.appendingPathComponent("fleet/host-bridge.log") }
     var appVersion: String {

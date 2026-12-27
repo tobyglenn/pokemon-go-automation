@@ -159,6 +159,17 @@ private struct PoGOFleetModelTests {
         let model = PoGOFleetModel(service: service, defaults: defaults)
         await model.startLocalBridge()
         precondition(model.bridgeRunning && model.onlinePeerComputers.count == 1, model.errorBanner)
+        let firstPhones = model.firstAndroidPhones
+        precondition(firstPhones.map(\.name) == ["usb"])
+        try service.createFirstProfiles(firstPhones)
+        let savedPhones = try Data(contentsOf:service.phoneProfilesURL)
+        precondition(String(decoding:savedPhones, as:UTF8.self).contains("id-usb"))
+        precondition(model.firstAndroidPhones.isEmpty)
+        do {
+            try service.createFirstProfiles(firstPhones)
+            preconditionFailure("A preexisting profile must never be replaced")
+        } catch {}
+        try FileManager.default.removeItem(at:service.phoneProfilesURL)
         precondition(model.selectedDeviceNames == ["red", "blue"])
         precondition(model.connectedDevices.allSatisfy { $0.roleTag == nil })
         precondition(model.resolveTargets(for: .selectableDevices()).cliDeviceArgs == ["--devices", "red", "blue"])

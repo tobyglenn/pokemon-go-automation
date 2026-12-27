@@ -205,6 +205,15 @@ final class PoGOFleetModel: ObservableObject {
 
     @Published private(set) var installingAndroidTools = false
 
+    var firstAndroidPhones: [DeviceSnapshot] {
+        guard !FileManager.default.fileExists(atPath:service.phoneProfilesURL.path),
+              ProcessInfo.processInfo.environment["POGO_FLEET_CONFIG"] == nil else { return [] }
+        return localStatus?.devices.filter {
+            $0.connected && $0.unregistered && !$0.busy && $0.platform == "android" &&
+            !$0.identifier.contains(":") && !$0.identifier.hasPrefix("emulator-") && !$0.identifier.contains("._adb-tls-")
+        } ?? []
+    }
+
     func downloadAndroidTools() {
         guard !installingAndroidTools else { return }
         installingAndroidTools = true

@@ -385,6 +385,20 @@ struct ControlRoomPage: View {
                     }
                 }.padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
             }
+            if !model.firstAndroidPhones.isEmpty {
+                let phones = model.firstAndroidPhones
+                HStack {
+                    Text("Ready for Starter: " + phones.map { $0.model.isEmpty ? "Android" : $0.model }.joined(separator: ", "))
+                    Spacer()
+                    Button("Create phone profiles") {
+                        do {
+                            try model.service.createFirstProfiles(phones)
+                            model.notice = "Phone profiles created. Review your selections before running."
+                            model.refreshNow()
+                        } catch { model.errorBanner = error.localizedDescription }
+                    }.buttonStyle(.borderedProminent)
+                }.padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius:14))
+            }
             fleetComputersCard
             connectedDevicesCard
             quickLaunchCard
