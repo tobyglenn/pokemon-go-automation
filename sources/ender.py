@@ -1,105 +1,66 @@
-"""Per-phone buddy and gift work for the evening fleet coordinator."""
+"""Per-phone buddy, training battle and gift work for the evening fleet coordinator."""
 from __future__ import annotations
 
 import argparse
 import asyncio
-from datetime import date, datetime, timedelta
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from . import clear_pokemon, starter
+from . import clear_pokemon, starter, starter_ios_session
+
+# Gym defenders eat the berries before gifts can fill the bag with more.
+PREP_STEPS = ("buddy", "battle", "gym", "gifts")
 
 
-async def heart_counts(phone):
-    await phone.tap_first(starter.BUDDY_PORTRAIT, starter.buddy_profile, "the buddy profile")
-    await asyncio.sleep(2)
-    image, boxes = await phone.read()
-    treats = battles = None
-    for attempt in range(3):
-        if treats is None:
-            treats = starter.treat_hearts(image, boxes)
-        row = starter.find_box(boxes, "battle together", "battle togeth")
-        if row is not None:
-            battles = starter.filled_hearts(image, row.center_y)
-        if battles is not None and treats is not None:
-            break
-        if attempt < 2:
-            x = int(image.width * .20)
-            await phone.swipe([x, int(image.height * .80)], [x, int(image.height * .40)], image, .6, scroll=True)
-            await asyncio.sleep(1.5)
-            image, boxes = await phone.read()
-    await phone.go_home()
-    return treats, battles
+async def prepare_phone(spec, args):
+    from . import evening_status
 
-
-async def finish_battles(phone):
-    _, before = await heart_counts(phone)
-    if before is None:
-        return starter.Report("buddy battles", False, "could not read the Battle together row")
-    for _ in range(max(0, 3 - before)):
-        await starter.battle_step(phone)
-        _, after = await heart_counts(phone)
-        if after is None or after <= before:
-            return starter.Report("buddy battles", False, f"could not verify progress beyond {before}/3")
-        before = after
-        if before >= 3:
-            break
-    return starter.Report("buddy battles", True, f"{before} verified Battle together hearts")
-
-
-async def prepare_phone(spec, args, day):
-    reports = []
-
-    async def action(label, task):
-        try:
-            return await task
-        except Exception as exc:
-            reports.append(starter.Report(label, False, str(exc)))
-            return None
-
-    async def buddy(phone):
-        return await starter.buddy_step(phone, args.berries)
-
-    first = await action("buddy", starter.with_phone(spec, args, buddy))
-    if first is not None:
-        reports.append(first)
-    battle = await action("buddy battles", starter.with_phone(spec, args, finish_battles))
-    if battle is not None:
-        reports.append(battle)
-    gifts = await action("gifts", starter.run_phone(spec, args, {"gifts"}))
-    reports.extend(gifts or [])
-    # Gifting and battles use part of the feeding cooldown. Release the phone
-    # between feedings and only repeat a feeding that advances the visible row.
-    for _ in range(starter.TREAT_HEARTS_MAX):
-        if date.today() != day:
-            break
-        counts = await action("buddy hearts", starter.with_phone(spec, args, heart_counts))
-        if counts is None:
-            break
-        before = counts[0]
-        if before is None:
-            reports.append(starter.Report("buddy treats", False, "could not read the treat row"))
-            break
-        if before >= starter.TREAT_HEARTS_MAX:
-            break
-        wait = starter.treat_wait(spec.name)
-        if (datetime.now() + timedelta(seconds=wait)).date() != day:
-            reports.append(starter.Report("buddy treats", False, f"{before} hearts; next feeding is tomorrow"))
-            break
-        if wait > 0:
-            print(f"[ender] {spec.name}: {before} treat hearts; next feeding in {wait/60:.1f} minutes", flush=True)
-            await asyncio.sleep(wait + 1)
-        result = await action("buddy treats", starter.with_phone(spec, args, buddy))
-        if result is None:
-            break
-        after = await action("buddy hearts", starter.with_phone(spec, args, heart_counts))
-        if after is None or after[0] is None or after[0] <= before:
-            reports.append(starter.Report("buddy treats", False, f"could not verify another heart after {before}"))
-            break
-        if after[0] >= starter.TREAT_HEARTS_MAX:
-            break
+    reports = await starter.run_phone(spec, args, set(PREP_STEPS))
     for report in reports:
         print(f"[ender] {spec.name}: {report.step}: {report.detail}", flush=True)
-    return all(report.ok for report in reports)
+    failed = [f"{report.step}: {report.detail}" for report in reports if not report.ok]
+    if failed:
+        # Keeps an iPhone's screen on at the closing review, so it can be rerun.
+        evening_status.note_failure(spec.name, evening_status.PREP, "; ".join(failed)[:500])
+    else:
+        evening_status.clear(spec.name, evening_status.PREP)
+    return not failed
+
+
+def local_ios_specs():
+    from . import config_paths, pokemon_fleet
+
+    fleet = pokemon_fleet.load_fleet(config_paths.default_config("pokemon-fleet.yaml"))
+    connected = pokemon_fleet.ios_connected_udids()
+    return [
+        spec for spec in fleet.devices.values()
+        if spec.enabled and spec.platform == "ios" and spec.identifier in connected
+    ]
+
+
+@contextmanager
+def reserve_ios(specs):
+    """Share Appium sessions across the steps and subprocesses on this host."""
+    from . import pokemon_fleet
+
+    def close(spec, reservation):
+        try:
+            reservation.close()
+        except Exception as exc:
+            print(f"[ender] {spec.name}: iPhone session cleanup failed: {exc}", flush=True)
+
+    with ExitStack() as cleanup:
+        for spec in specs:
+            if spec.platform != "ios" or starter_ios_session.directory(spec.identifier) is not None:
+                continue
+            reservation = ExitStack()
+            try:
+                reservation.enter_context(starter_ios_session.reserve(spec))
+            except pokemon_fleet.FleetError as exc:
+                print(f"[ender] {spec.name}: could not reserve iPhone: {exc}", flush=True)
+                continue
+            cleanup.callback(close, spec, reservation)
+        yield
 
 
 def prepare_handsets():
@@ -111,7 +72,8 @@ def prepare_handsets():
 
 async def prepare_local(selected=None):
     from . import trading_accounts
-    args = starter.parse_args(["--only", "buddy", "battle", "gifts"])
+    args = starter.parse_args(["--only", *PREP_STEPS])
+    args.hourly_goplus = True
     here = await clear_pokemon.attached_devices(argparse.Namespace(devices=None, exclude_devices=[]))
     if selected is None:
         selected = trading_accounts.transports([spec.name for spec in here], trading_accounts.aliases()).values()
@@ -120,8 +82,8 @@ async def prepare_local(selected=None):
     if not here:
         print("[ender] no participating phones attached to this host", flush=True)
         return 0
-    today = date.today()
-    results = await asyncio.gather(*(prepare_phone(spec, args, today) for spec in here))
+    with reserve_ios(here):
+        results = await asyncio.gather(*(prepare_phone(spec, args) for spec in here))
     return int(not all(results))
 
 
@@ -144,26 +106,188 @@ def _review_roster(local):
     return cfg, fleet, machines, owners, clear_path
 
 
-async def trade_and_review(local=False):
-    """Fill the daily trade budgets from the live favorites, then open each SafeTrash for review.
+async def trash_first(local=False, *, after_trades=False) -> int:
+    """Transfer traded 0-2* Pokémon on every attached phone before any trade.
+
+    `after_trades` is the second pass: trades had first pick of the useful
+    spares, so a donor that is short of room now has its junk cleared.
+
+    The same verified sweep the closing review runs (Leave Out on specials),
+    moved to the front so the evening starts with room. Donors also get the
+    authorised low-water storage auto-clean; the receiver only gets the sweep.
+    """
+    from . import (collect_trades as collect, config_paths, fleet_entrypoint, pokemon_fleet,
+                   remote_target, storage_autoclean, trading_accounts)
+
+    fleet = pokemon_fleet.load_fleet(config_paths.default_config("pokemon-fleet.yaml"))
+    machines = fleet_entrypoint.machine_configs()
+    here = fleet_entrypoint.local_machine(machines)
+    survey = {here: machines[here]} if local else machines
+    owners, _ = await asyncio.to_thread(remote_target.discover_attached_devices, fleet, survey)
+    handsets = trading_accounts.transports(owners, trading_accounts.aliases())
+    by_machine: dict[str, list[str]] = {}
+    for phone in handsets.values():
+        by_machine.setdefault(owners[phone], []).append(phone)
+    if not by_machine:
+        print("[ender] trash first: no phone attached", flush=True)
+        return 0
+    receiver = collect.load_config().get("receiver")
+    step = "clear room" if after_trades else "trash first"
+    print(("[ender] clear room after trades: " if after_trades else "[ender] trash first: traded 0-2* sweep on ") + ", ".join(
+        f"{m}: {', '.join(p)}" for m, p in by_machine.items()), flush=True)
+
+    async def clean_local(phone):
+        try:
+            res = await storage_autoclean.clean_device(fleet.devices[phone], receiver=receiver,
+                                                     sweep_traded=not after_trades, after_trades=after_trades)
+            print(f"[ender] {phone}: {step}: {res.summary()}", flush=True)
+            return 0
+        except Exception as exc:  # trading still runs; the closing sweep tries again
+            print(f"[ender] {phone}: {step} incomplete: {type(exc).__name__}: {exc}", flush=True)
+            return 1
+
+    async def clean_remote(machine, phones):
+        command = fleet_entrypoint.remote_shell_command(
+            machine, machines[machine], ["-u", "-m", "storage_clean",
+                                         "--after-trades" if after_trades else "--sweep-traded", "--devices", *phones])
+        process = await asyncio.create_subprocess_exec(*command)
+        return int(await process.wait() != 0)
+
+    jobs = [clean_local(phone) for phone in by_machine.pop(here, [])]
+    jobs += [clean_remote(machine, phones) for machine, phones in by_machine.items()]
+    return int(any(await asyncio.gather(*jobs)))
+
+
+async def collect_first(local=False) -> int:
+    """Run the dated `ender_collect_first` collection before the priority trades.
+
+    collect-trades.json: {"ender_collect_first": {"config": "<collect config>",
+    "receiver": "<device>", "exclude": [<donors to skip>], "until": "YYYY-MM-DD"}}. Its targets run in order
+    on the configured receiver; ordinary trades only (price 100, no specials).
+    """
+    from datetime import date
+
+    from . import collect_trades as collect, config_paths
+
+    spec = collect.load_config().get("ender_collect_first")
+    if not spec:
+        return 0
+    until = spec.get("until")
+    if until and date.today() > date.fromisoformat(str(until)):
+        print(f"[ender] collect first: expired on {until}; skipped", flush=True)
+        return 0
+    name = str(spec["config"])
+    path = (config_paths.expand_user_path(name) if "/" in name or name.startswith("~")
+            else str(config_paths.default_config(name)))
+    cli = ["--targets-only", "--config-file", str(path), *(["--local"] if local else [])]
+    if spec.get("receiver"):
+        cli += ["--receiver", str(spec["receiver"])]
+    if spec.get("include_last"):
+        cli.append("--include-last")
+    if spec.get("exclude"):
+        cli += ["--exclude-devices", *map(str, spec["exclude"])]
+    print(f"[ender] collect first: {' '.join(cli)}", flush=True)
+    try:
+        return await collect.run(collect.parse_args(cli))
+    except Exception as exc:  # the priority trades still run
+        print(f"[ender] collect first incomplete: {type(exc).__name__}: {exc}", flush=True)
+        return 1
+
+
+async def tag_98plus(local=False):
+    """Tag any untagged 98% Pokémon as 98Plus on attached phones before trading."""
+    from . import ender_tag98
+
+    return await ender_tag98.tag_fleet(local)
+
+
+async def trade_fleet(local=False) -> tuple[int, bool]:
+    """Tag untagged 98%s and trade. Return the status and whether the closing sweep can run.
 
     Trading reads the handsets' current pinned favorites (priority_trade), so
     the evening never depends on an inventory snapshot taken on an earlier day.
     """
-    from . import collector_night, priority_trade
-    args = priority_trade.parse_args(["--local"] if local else [])
+    from . import evening_status, priority_trade
+
+    untagged: list[str] = []
+    evening_status.clear_kind(evening_status.TRADE)
+    try:
+        _, failed, receiver = await tag_98plus(local)
+        for name in failed:
+            evening_status.note_failure(name, evening_status.TRADE,
+                                        "pre-trade 98Plus tagging failed; left out of trades")
+        if failed:
+            if receiver and receiver in failed:
+                print(
+                    f"[ender] skipping trades because pre-trade 98Plus tagging failed on receiver {receiver}",
+                    flush=True,
+                )
+                return 1, False
+            untagged = list(failed)
+            print(
+                f"[ender] deferring {', '.join(untagged)} from trades until pre-trade 98Plus tagging succeeds",
+                flush=True,
+            )
+    except Exception as exc:
+        print(f"[ender] pre-trade 98Plus tagging incomplete: {type(exc).__name__}: {exc}", flush=True)
+        evening_status.note_failure("*", evening_status.TRADE, f"pre-trade tagging incomplete: {exc}")
+        return 1, False
+
+    first = await collect_first(local)
+    cli = ["--shiny-first", *(["--local"] if local else [])]
+    if untagged:
+        cli.extend(["--untagged-devices", *untagged])
+    args = priority_trade.parse_args(cli)
     try:
         trade = await priority_trade.run(args)
     except Exception as exc:  # The review and display sleep still run.
         print(f"[ender] trading incomplete: {type(exc).__name__}: {exc}", flush=True)
+        evening_status.note_failure("*", evening_status.TRADE, f"trading incomplete: {exc}")
         trade = 1
+    unresolved = any(evening_status.failures(name).get(evening_status.TRADE) for name in untagged)
+    return int(unresolved) or trade or first, True
+
+
+async def trade_and_review(local=False, *, meltan=False):
+    trash = await trash_first(local)
+    status, transfer_traded = await trade_fleet(local)
+    status = status or trash
+    # The lists are open to trades until now; the review then locks the screens.
+    room = await trash_first(local, after_trades=True)
+    box = await meltan_box(local) if meltan else 0
+    review = await review_storage(local, transfer_traded=transfer_traded)
+    return status or room or box or review
+
+
+async def meltan_box(local=False):
+    """Every 3 days: send a shiny per phone to HOME and open every Mystery Box together.
+
+    Runs before the closing review, which locks the screens: the HOME phone is
+    an iPhone and cannot receive once locked. Screens are left on for the review.
+    """
+    from . import meltan_box as box
+
+    cli = ["--if-due", "--no-sleep", "--evening", *(["--local"] if local else [])]
+    print("[ender] Meltan Mystery Box (every 3 days)", flush=True)
+    try:
+        return await box.run(box.parse_args(cli))
+    except Exception as exc:  # the review and display sleep still run
+        print(f"[ender] Meltan Mystery Box incomplete: {type(exc).__name__}: {exc}", flush=True)
+        return 1
+
+
+async def review_storage(local=False, *, transfer_traded=False, transfer_safe_trash=True):
+    """Auto-transfer SafeTrash (on non-living-dex phones with 98Plus verified) and sleep displays."""
+    from . import collector_night
+
     try:
         cfg, fleet, machines, owners, clear_path = await asyncio.to_thread(_review_roster, local)
         receiver = cfg.get("receiver")
-        review = await collector_night.finish(
+        return await collector_night.finish(
             owners, machines, list(owners), clear_path, cfg, receiver,
-            transports=getattr(fleet, "transports", {}), devices=fleet.devices, pinned=True)
+            transports=getattr(fleet, "transports", {}), devices=fleet.devices, pinned=True,
+            transfer_traded=transfer_traded,
+            transfer_safe_trash=transfer_traded and transfer_safe_trash)
     except Exception as exc:
         print(f"[ender] storage review incomplete: {type(exc).__name__}: {exc}", flush=True)
-        review = 1
-    return trade or review
+        return 1

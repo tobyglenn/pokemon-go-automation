@@ -6,7 +6,7 @@ import time
 from PIL import Image
 from selenium.common.exceptions import NoAlertPresentException
 
-from .goplus_android import ACCESSORY_KEY, CONNECTION_SETTLE, POLL_GAP, GoPlusError
+from .goplus_android import ACCESSORY_KEY, CONNECTION_SETTLE, DISC_LOOK_GAP, DISC_LOOKS, POLL_GAP, GoPlusError
 from .goplus_android import accessory_point, find_accessory_disc, is_go_plus_name
 
 
@@ -40,10 +40,19 @@ async def reconnect(phone, *, timeout: float) -> str:
     driver = target.device.driver
     accepted = await asyncio.to_thread(accept_pairing_alert, driver)
     if not accepted:
-        image = await phone.go_home()
-        point = accessory_point(image, target.mapped(ACCESSORY_KEY, image))
+        # The SE's disc was missing at the start of ender (26 Nov) with an egg
+        # hatch arriving moments later; look again for a while, as on Android.
+        point = None
+        for _ in range(DISC_LOOKS):
+            image = await phone.go_home()
+            point = find_accessory_disc(image)
+            if point is not None:
+                break
+            await asyncio.sleep(DISC_LOOK_GAP)
+        point = point or accessory_point(image, target.mapped(ACCESSORY_KEY, image))
         if point is None:
-            raise GoPlusError("Go Plus button is missing from the map")
+            raise GoPlusError("Go Plus button is missing from the map (screen saved: "
+                              f"{phone.save(image, 'no-go-plus-button')})")
         if connected_icon(image, point):
             return "already connected (green Go Plus icon)"
         await phone.tap(point, image)

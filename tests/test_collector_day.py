@@ -15,6 +15,39 @@ from sources import collector_day as day, collect_trades as collect, trade_local
 
 
 class FleetDayTests(unittest.TestCase):
+    def test_next_exact_return_checks_live_reserve_without_another_storage_visit(self):
+        targets = [collect.TargetSpec("returns", str(n), f"!favorite&{n}") for n in (25, 26, 27)]
+        phone = SimpleNamespace(name="receiver", ios=False)
+        pool = day.Offers(targets, 2, count=3, try_next_exact_in_picker=True)
+        pool.used()
+        with patch.object(day.starter, "open_storage", side_effect=AssertionError("left the profile")), \
+             patch.object(collect, "choose_filtered_tile", new_callable=AsyncMock) as pick:
+            asyncio.run(pool.prepare(phone))
+            pick.return_value = 4
+            asyncio.run(pool.pick(phone))
+            self.assertEqual(pick.await_args.args[1], "!favorite&26")
+            self.assertEqual(pick.await_args.kwargs["keep_copies"], 2)
+            self.assertEqual(pool.ready_term, "!favorite&26")
+            pool.count = 3
+            pool.used()
+            pick.side_effect = collect.ReserveHeld(2, "returns")
+            with self.assertRaises(day.OffersChanged):
+                asyncio.run(pool.pick(phone))
+            self.assertEqual(pool.held, {"27": 2})
+            self.assertFalse(pool.available)
+
+    def test_failed_inline_return_uses_storage_again(self):
+        targets = [collect.TargetSpec("returns", str(n), f"!favorite&{n}") for n in (25, 26)]
+        pool = day.Offers(targets, 2, count=3, try_next_exact_in_picker=True)
+        pool.used()
+        phone = SimpleNamespace(name="receiver", ios=False)
+        with patch.object(collect, "choose_filtered_tile", side_effect=trade_local.TradeExpired("receiver")):
+            with self.assertRaises(trade_local.TradeExpired):
+                asyncio.run(pool.pick(phone))
+        with patch.object(day.starter, "open_storage", side_effect=RuntimeError("entered storage")):
+            with self.assertRaisesRegex(RuntimeError, "entered storage"):
+                asyncio.run(pool.prepare(phone))
+
     def test_local_remote_receipts_merge_with_reported_caps_only_for_their_date(self):
         from datetime import datetime, timedelta
         from sources import trade_history
@@ -25,6 +58,8 @@ class FleetDayTests(unittest.TestCase):
              patch.object(day.fleet_entrypoint, "local_machine", return_value="local"), \
              patch.object(day.fleet_entrypoint, "remote_shell_command", return_value=[]), \
              patch.object(day.subprocess, "run") as remote:
+            remote.return_value.returncode = 0
+            remote.return_value.stderr = ""
             trade_history.append_event({"id":"shared", "pair":["a","b"], "reason":"trade.py"}, now, Path(tmp))
             local = (Path(tmp) / f"history-{now.date()}.jsonl").read_text()
             trade_history.append_event({"pair":[], "capped_devices":["a"]}, now, Path(tmp))
@@ -37,6 +72,25 @@ class FleetDayTests(unittest.TestCase):
             self.assertEqual(day.day_counts(["a","b","c"], machines, (now + timedelta(days=1)).date()),
                              {"a":0,"b":0,"c":0})
 
+    def test_a_switched_off_computer_is_skipped(self):
+        from datetime import datetime
+        machines = {"local": {}, "remote": {}}
+        day.fleet_entrypoint.OFFLINE_HOSTS.discard("remote")
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(day.starter_trade, "NEEDS_DIR", Path(tmp)), \
+             patch.object(day.fleet_entrypoint, "local_machine", return_value="local"), \
+             patch.object(day.fleet_entrypoint, "remote_shell_command", return_value=[]), \
+             patch.object(day.subprocess, "run") as remote:
+            remote.return_value.returncode = 255
+            remote.return_value.stdout = ""
+            remote.return_value.stderr = "ssh: connect to host peer.example port 22: Host is down\n"
+            self.assertEqual(day.day_counts(["a"], machines, datetime(2026, 5, 4).date()), {"a": 0})
+            self.assertIn("remote", day.fleet_entrypoint.OFFLINE_HOSTS)
+            remote.reset_mock()
+            day.day_counts(["a"], machines, datetime(2026, 5, 4).date())
+            remote.assert_not_called()
+        day.fleet_entrypoint.OFFLINE_HOSTS.discard("remote")
+
     def test_transaction_id_deduplicates_distinct_serializations_but_rejects_account_conflict(self):
         from datetime import datetime
         from sources import trade_history
@@ -48,6 +102,8 @@ class FleetDayTests(unittest.TestCase):
              patch.object(day.fleet_entrypoint, "remote_shell_command", return_value=[]), \
              patch.object(day.trading_accounts, "aliases", return_value={"spare": "a"}), \
              patch.object(day.subprocess, "run") as remote:
+            remote.return_value.returncode = 0
+            remote.return_value.stderr = ""
             trade_history.append_event({"id": "one-exchange", "pair": ["a", "b"]}, now, Path(tmp))
             remote.return_value.stdout = json.dumps({"id": "one-exchange", "pair": ["b", "spare"],
                                                       "evidence": "peer copy"})

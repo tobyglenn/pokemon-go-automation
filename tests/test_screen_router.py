@@ -23,6 +23,16 @@ def spec(name: str, platform: str, identifier: str) -> pokemon_fleet.DeviceSpec:
     return SimpleNamespace(name=name, platform=platform, identifier=identifier, enabled=True)
 
 
+class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hung_adb_client_is_reaped(self):
+        client = SimpleNamespace(communicate=AsyncMock(side_effect=asyncio.TimeoutError))
+        with (patch.object(asyncio, "create_subprocess_exec", return_value=client),
+              patch.object(screen_router.android_common, "kill_and_reap", new_callable=AsyncMock) as reap):
+            with self.assertRaisesRegex(RuntimeError, "adb devices timed out"):
+                await screen_router.adb_states()
+            reap.assert_awaited_once_with(client)
+
+
 class ClassifyTests(unittest.TestCase):
     """Each screen names one job; the ones that look alike are told apart."""
 
@@ -137,7 +147,7 @@ class CommandTests(unittest.TestCase):
         phones = [spec("android-one", "android", "SERIAL1"), spec("ios-one", "ios", "UDID")]
         self.assertEqual(
             screen_router.command(screen_router.CATCH, phones, self.args()),
-            ["catch.py", "--devices", "SERIAL1", "--devices", "ios-one"],
+            ["catch.py", "--local", "--devices", "SERIAL1", "--devices", "ios-one"],
         )
 
 

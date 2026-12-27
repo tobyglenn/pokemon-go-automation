@@ -17,6 +17,7 @@ from PIL import Image, ImageDraw
 
 from sources import excellent_throw_android as throw
 from sources import excellent_throw_ios
+from sources import gbl_vision
 
 
 def raw_frame(width: int, height: int, *, colorspace: bool) -> bytes:
@@ -521,9 +522,20 @@ class NanabFeedTests(unittest.IsolatedAsyncioTestCase):
             throw, "capture_frame", self.capture(device)
         ), patch.object(
             throw, "fallback_target", lambda *_a: excellent_throw_ios.RingLock(360, 700, 90, 90, 1.0)
-        ), patch("sources.berry_android.picker_read", lambda _f: [("nanab", [100, 1400])]),                 patch("asyncio.sleep", self.nosleep):
+        ), patch("sources.berry_android.picker_read", lambda _f: [("nanab", [100, 1400])]), \
+                patch("sources.gbl_vision.recognize", self.recognize_ball), \
+                patch("asyncio.sleep", self.nosleep):
             await throw.use_nanab_berry(device, self.ball, self.encounter, Path(tmp))
         return device
+
+    @staticmethod
+    def recognize_ball(_image: Image.Image) -> list[gbl_vision.OCRBox]:
+        """The chooser names the ball it holds; the tap goes to the ball above it.
+
+        Placed so the ball lands where the old fixed slot pointed, which is
+        what the feed assertions below check.
+        """
+        return [gbl_vision.OCRBox("Great Ball", 1.0, 339, 1291, 40, 20)]
 
     @staticmethod
     def capture(device):
@@ -775,6 +787,63 @@ class ThrowGestureTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(
             [100, 1400], device.taps, "the picker is not needed for a held berry"
         )
+
+
+class SnowSceneTests(unittest.TestCase):
+    """The winter scene's blue snow hid the ball (samsung, 22 Dec 2026)."""
+
+    VIEW = (420, 910)
+
+    def scene(self, paint=None):
+        from PIL import Image, ImageDraw
+        image = Image.new("RGB", self.VIEW, (65, 145, 222))
+        if paint:
+            draw = ImageDraw.Draw(image)
+            draw.pieslice((135, 770, 285, 920), 180, 360, fill=paint)
+            draw.pieslice((135, 770, 285, 920), 0, 180, fill=(210, 212, 212))
+            draw.rectangle((135, 838, 285, 850), fill=(4, 4, 4))
+        return image
+
+    def test_red_and_great_balls_are_found_on_snow(self):
+        from sources import excellent_throw_ios
+        for paint in ((208, 10, 12), (59, 85, 226)):
+            ball = excellent_throw_ios.locate_throw_ball(self.scene(paint), self.VIEW)
+            self.assertIsNotNone(ball, paint)
+            self.assertLessEqual(abs(ball.center_x - 210), 6)
+
+    def test_snow_tinted_corner_buttons_are_found(self):
+        from PIL import ImageDraw
+        from sources import excellent_throw_ios
+        image = self.scene((208, 10, 12))
+        draw = ImageDraw.Draw(image)
+        for x in (52, 367):
+            draw.ellipse((x - 28, 794, x + 28, 850), fill=(172, 203, 238))
+        berry, held = excellent_throw_ios.locate_encounter_buttons(image)
+        self.assertLessEqual(max(abs(berry[0] - 52), abs(held[0] - 367), abs(berry[1] - 822)), 5)
+
+    def test_bare_snow_is_not_a_ball(self):
+        from sources import excellent_throw_ios
+        self.assertIsNone(excellent_throw_ios.locate_throw_ball(self.scene(), self.VIEW))
+
+    def test_ultra_ball_and_buttons_are_found_on_rainy_winter_snow(self):
+        # Measured on razr's Wooper CP 365 (23 Dec 2026): shaded snow ~(46,87,146),
+        # corner plates ~(146,163,189).
+        from PIL import Image, ImageDraw
+        from sources import excellent_throw_ios
+        image = Image.new("RGB", self.VIEW, (46, 87, 146))
+        draw = ImageDraw.Draw(image)
+        draw.pieslice((135, 770, 285, 920), 180, 360, fill=(20, 24, 28))
+        draw.rectangle((165, 780, 185, 838), fill=(172, 166, 70))
+        draw.rectangle((235, 780, 255, 838), fill=(172, 166, 70))
+        draw.pieslice((135, 770, 285, 920), 0, 180, fill=(210, 212, 212))
+        draw.rectangle((135, 838, 285, 850), fill=(4, 4, 4))
+        for x in (52, 367):
+            draw.ellipse((x - 28, 794, x + 28, 850), fill=(146, 163, 189))
+        ball = excellent_throw_ios.locate_throw_ball(image, self.VIEW)
+        self.assertIsNotNone(ball)
+        self.assertLessEqual(abs(ball.center_x - 210), 6)
+        berry, held = excellent_throw_ios.locate_encounter_buttons(image)
+        self.assertLessEqual(max(abs(berry[0] - 52), abs(held[0] - 367), abs(berry[1] - 822)), 5)
 
 
 if __name__ == "__main__":
@@ -1073,3 +1142,47 @@ class SizeRecordCardTests(unittest.TestCase):
             self.assertTrue(throw.RECORD_CARD.search(gbl_vision.normalize(text)), text)
         for text in ("Pokemon caught", "Record a GO Snapshot", "Misdreavus"):
             self.assertFalse(throw.RECORD_CARD.search(gbl_vision.normalize(text)), text)
+
+
+class ScreencapRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_screenshot_raw_retries_on_timeout(self) -> None:
+        from unittest.mock import AsyncMock, patch
+        from PIL import Image
+
+        device = throw.AndroidDevice(
+            device=None,
+            serial="TEST",
+            label="test-phone",
+            viewport=(720, 1600),
+            config=throw.AndroidThrowConfig(
+                wait_seconds=1.0,
+                calibration_hold_seconds=0.2,
+                pulse_hold_seconds=0.1,
+                target_ratio_min=0.1,
+                target_ratio_max=0.5,
+                max_pulses=1,
+                max_ring_attempts=1,
+                throw_duration_ms=140,
+                end_offset_height=0.4,
+                curve_direction="left",
+                curve_offset_width=0.0,
+                spin_radius_width=0.0,
+                spin_turns=0.0,
+                spin_segment_ms=10,
+                pre_throw_pause_seconds=0.0,
+                result_capture_seconds=0.0,
+            ),
+        )
+        proc = SimpleNamespace(
+            communicate=AsyncMock(side_effect=[throw.asyncio.TimeoutError(), (b"raw", b"")]),
+            returncode=None,
+        )
+        expected = Image.new("RGB", (720, 1600))
+        with patch.object(throw.asyncio, "create_subprocess_exec", AsyncMock(return_value=proc)), \
+                patch.object(throw.android_common, "kill_and_reap", AsyncMock()) as reap, \
+                patch.object(throw.asyncio, "sleep", AsyncMock()), \
+                patch.object(throw, "decode_raw_framebuffer", return_value=expected), \
+                patch.object(throw, "SCREENCAP_RETRY_DELAY", 0.0):
+            img = await device.screenshot_raw()
+        self.assertIs(img, expected)
+        self.assertEqual(reap.await_count, 1)

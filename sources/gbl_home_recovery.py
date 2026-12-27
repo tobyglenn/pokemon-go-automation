@@ -36,16 +36,21 @@ import argparse
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime
+import gzip
+import math
 import io
 from pathlib import Path
+import re
+import shlex
 import subprocess
 import time
 from typing import Any, Sequence
+import zlib
 
 from PIL import Image
 import yaml
 
-from . import gbl_vision
+from . import android_common, gbl_vision
 
 
 class HomeRecoveryError(Exception):
@@ -87,6 +92,11 @@ BALL_BAND_X = (0.35, 0.65)
 BALL_BAND_Y = (0.78, 1.00)
 BALL_MIN_RED = 10       # px of red in a column before it counts as the ball
 BALL_RED_GAP = 12       # px of non-red that ends one red run in a column
+# The shape check: the ball is centred on every phone.
+BALL_SHAPE_RADII = (0.045, 0.052)   # of screen width, just inside the drawn edge
+BALL_SHAPE_Y = (0.89, 0.965)
+BALL_SHAPE_MATCH = 0.9              # of the sampled points in each half
+BALL_CENTRE_SLACK = 0.02
 BALL_MIN_COLUMNS = 20   # px across, so a red map pin cannot pass for the ball
 
 # --- The main menu's action discs ---
@@ -123,7 +133,7 @@ def _ball_red(pixel: tuple[int, int, int]) -> bool:
 
 
 def _near_white(pixel: tuple[int, int, int]) -> bool:
-    return min(pixel) > 225 and max(pixel) - min(pixel) < 25
+    return min(pixel) > 200 and max(pixel) - min(pixel) < 25
 
 
 def _menu_teal(pixel: tuple[int, int, int]) -> bool:
@@ -131,7 +141,42 @@ def _menu_teal(pixel: tuple[int, int, int]) -> bool:
     return blue > red + 25 and green > red + 15 and red < 140 and blue > 90
 
 
+def _centred_pokeball(image: Image.Image) -> list[int] | None:
+    """The map's ball by its shape: a red upper half on a white lower half, mid-screen.
+
+    For the frames where the colour runs below fail because something red and white
+    stands against the ball (moto-g's Hisuian Growlithe, 22 Dec 2026)."""
+    width, height = image.size
+    pixels = image.load()
+    inner = [(math.cos(math.radians(a)) * f, math.sin(math.radians(a)) * f)
+             for a in range(25, 156, 10) for f in (0.6, 0.8)]
+    best = None
+    for radius in (int(width * f) for f in BALL_SHAPE_RADII):
+        points = [(round(dx * radius), round(dy * radius)) for dx, dy in inner]
+        for y in range(int(height * BALL_SHAPE_Y[0]), min(int(height * BALL_SHAPE_Y[1]), height - radius), 2):
+            for x in range(int(width * 0.485), int(width * 0.515) + 1, 2):
+                red = sum(_ball_red(pixels[x + dx, y - dy][:3]) for dx, dy in points)
+                if red < BALL_SHAPE_MATCH * len(points):
+                    continue
+                white = sum(_near_white(pixels[x + dx, y + dy][:3]) for dx, dy in points)
+                if white < BALL_SHAPE_MATCH * len(points):
+                    continue
+                found = (red + white, -abs(x - width // 2), x, y)  # ties go to the middle
+                if best is None or found > best:
+                    best = found
+    return None if best is None else [best[2], best[3]]
+
+
 def find_pokeball(image: Image.Image) -> list[int] | None:
+    """The map's pokeball, in image pixels, or None when it is not on screen."""
+    point = _pokeball_by_runs(image)
+    if point is not None and abs(point[0] - image.width / 2) <= image.width * BALL_CENTRE_SLACK:
+        return point
+    # Missing, or dragged sideways by a neighbour: the shape is the better witness.
+    return _centred_pokeball(image) or point
+
+
+def _pokeball_by_runs(image: Image.Image) -> list[int] | None:
     """The map's pokeball, in image pixels, or None when it is not on screen.
 
     A column belongs to the ball when it holds a run of the ball's red and then
@@ -325,6 +370,15 @@ def safety_notice_ok(image: Image.Image) -> list[int] | None:
     return gbl_vision.safety_notice_point(boxes, image)
 
 
+def party_play_rejoin(image: Image.Image) -> list[int] | None:
+    """Where 'Continue Party Play?' draws REJOIN PARTY, or None if not up."""
+    try:
+        boxes = gbl_vision.recognize(image)
+    except Exception:
+        return None
+    return gbl_vision.party_play_rejoin_point(boxes)
+
+
 # --- Devices ---
 
 def package_in_front(dumped: str) -> str:
@@ -372,6 +426,10 @@ class Target:
         """Put the game back in front where the platform can.  True if it acted."""
         return False
 
+    async def restart_game(self) -> None:
+        """Quit and relaunch Pokémon GO on this handset."""
+        raise HomeRecoveryError(f'{self.label}: game restart is unavailable')
+
     async def close(self) -> None:
         """Hand the phone back.
 
@@ -389,9 +447,10 @@ def phone_needs_wake(power: str, window: str) -> bool:
     policy dump and the status bar holding focus.
     """
     return (
-        'mWakefulness=Asleep' in power
+        re.search(r'(?m)^\s*mWakefulness=(Asleep|Dozing|Dreaming)\s*$', power) is not None
         or 'isKeyguardShowing=true' in window
         or 'showingAndNotOccluded=true' in window
+        or re.search(r'(?m)^\s*(showing|mIsShowing)=true\s*$', window) is not None
     )
 
 
@@ -401,6 +460,9 @@ class AndroidTarget(Target):
         self.serial = serial
         self.display_id: str | None = None
         self.config: dict[str, Any] = {}
+        self.fast_usb_screens = False
+        self._usb_raw_seconds: float | None = None
+        self._usb_gzip = False
 
     def _adb(self, *arguments: str, binary: bool = False, timeout: float = 30):
         return subprocess.run(
@@ -439,8 +501,56 @@ class AndroidTarget(Target):
             time.sleep(1.0)
             self._adb('shell', 'wm', 'dismiss-keyguard', timeout=10)
             time.sleep(2.0)
+            self._lift_keyguard()
         except Exception:
             pass
+
+    def _lift_keyguard(self) -> None:
+        """Take the keyguard down, whichever way this phone lets it go.
+
+        `wm dismiss-keyguard` only lifts a keyguard without a secure
+        credential, and a swipe only works on some of them.  The MENU key is
+        the one that lifted the razr's on 21 Dec 2026: a run that ends by
+        switching the display off leaves the phone locked, and the next run
+        then read the lock screen as "Pokemon GO is not in front" for a whole
+        afternoon.  None of these types a PIN.
+        """
+        try:
+            self._adb('shell', 'input', 'keyevent', '82', timeout=10)   # MENU
+            time.sleep(1.5)
+        except Exception:
+            pass
+        self._lift_swipe_lock()
+
+    def _lift_swipe_lock(self) -> None:
+        """Swipe the keyguard up, for a lock screen `dismiss-keyguard` will not take.
+
+        Harmless when there is no lock at all, and it does not type a PIN.
+        """
+        try:
+            width, height = self._screen_size()
+            if not width or not height:
+                return
+            self._adb(
+                'shell',
+                f'input swipe {width // 2} {int(height * 0.82)} '
+                f'{width // 2} {int(height * 0.25)} 300',
+                timeout=10,
+            )
+            time.sleep(1.5)
+        except Exception:
+            pass
+
+    def _screen_size(self) -> tuple[int, int]:
+        """The screen's pixel size, or (0, 0) when the phone will not say."""
+        try:
+            out = self._adb('shell', 'wm', 'size', timeout=10).stdout or ''
+        except Exception:
+            return 0, 0
+        match = re.search(r'(\d+)x(\d+)', out)
+        if not match:
+            return 0, 0
+        return int(match.group(1)), int(match.group(2))
 
     def _read_handset_config(self) -> dict[str, Any]:
         """The handset's own AutoTraderConfig.yaml, which is where GBL reads."""
@@ -451,10 +561,44 @@ class AndroidTarget(Target):
             return {}
         return loaded if isinstance(loaded, dict) else {}
 
+    def _usb_frame(self, display):
+        capture = ['screencap', *display]
+        args = [shlex.join(capture) + ' | gzip -1'] if self._usb_gzip else capture
+        started = time.monotonic()
+        try:
+            result = self._adb('exec-out', *args, binary=True, timeout=4)
+            data = gzip.decompress(result.stdout) if self._usb_gzip else result.stdout
+            frame = android_common.parse_framebuffer(data, exact=True) if result.returncode == 0 else None
+        except (subprocess.TimeoutExpired, OSError, EOFError, zlib.error):
+            frame = None
+        if frame is None or not frame[0] or not frame[1]:
+            return None
+        width, height, offset, data = frame
+        image = Image.frombytes('RGB', (width, height), memoryview(data)[offset:], 'raw', 'RGBX')
+        elapsed = time.monotonic() - started
+        if self._usb_raw_seconds is None:
+            self._usb_raw_seconds = elapsed
+            # Fast USB links need no compression. On slower links compare a
+            # lossless compressed frame against the first uncompressed one.
+            self._usb_gzip = elapsed >= 0.5
+        elif self._usb_gzip and elapsed >= self._usb_raw_seconds:
+            self._usb_gzip = False
+        return image
+
     async def screenshot(self) -> Image.Image:
-        arguments = ['exec-out', 'screencap', '-p']
-        if self.display_id:
-            arguments += ['-d', self.display_id]
+        display = ['-d', self.display_id] if self.display_id else []
+        if self.fast_usb_screens:
+            compressed = self._usb_gzip
+            image = await asyncio.to_thread(self._usb_frame, display)
+            if image is None and compressed:
+                self._usb_gzip = False
+                image = await asyncio.to_thread(self._usb_frame, display)
+            if image is not None:
+                self._last_raw_png = None
+                return image
+            # Use the resilient PNG path for this session after a malformed or slow raw read.
+            self.fast_usb_screens = False
+        arguments = ['exec-out', 'screencap', '-p', *display]
         # Unity's adb restarts the M3's adb server every few minutes; a read
         # in that gap comes back empty or cut short, and three quick tries
         # all landed in it (sample-receiver and sample-android-a, 7 Nov).  Wait for the phone to
@@ -471,7 +615,9 @@ class AndroidTarget(Target):
                 # A PNG cut off mid-transfer starts right but fails to decode
                 # ("image file is truncated", sample-receiver, 7 Nov): read again.
                 try:
-                    return Image.open(io.BytesIO(result.stdout)).convert('RGB')
+                    img = Image.open(io.BytesIO(result.stdout)).convert('RGB')
+                    self._last_raw_png = (id(img), result.stdout)
+                    return img
                 except OSError:
                     pass
             if time.monotonic() >= deadline:
@@ -497,6 +643,12 @@ class AndroidTarget(Target):
 
     def game_running(self) -> bool:
         return bool((self._adb('shell', 'pidof', GAME_PACKAGE).stdout or '').strip())
+
+    async def restart_game(self) -> None:
+        stopped = await asyncio.to_thread(self._adb, 'shell', 'am', 'force-stop', GAME_PACKAGE)
+        if stopped.returncode:
+            raise HomeRecoveryError(f'{self.label}: could not quit Pokémon GO')
+        await self.restore()
 
     async def restore(self) -> bool:
         """Bring Pokemon GO back, whether it is behind something or gone.
@@ -557,6 +709,14 @@ class IOSTarget(Target):
         # the game through that, and the switcher is where recovery most often
         # has to start.
         return await self.device.restore_foreground()
+
+    async def restart_game(self) -> None:
+        bundle = self.device.config.ios_device.get('bundle_id', GAME_PACKAGE)
+        try:
+            await asyncio.to_thread(self.device.driver.execute_script, 'mobile: terminateApp', {'bundleId': bundle})
+            await asyncio.to_thread(self.device.driver.execute_script, 'mobile: activateApp', {'bundleId': bundle})
+        except Exception as exc:
+            raise HomeRecoveryError(f'{self.label}: could not relaunch Pokémon GO ({exc})') from exc
 
 
 def fleet_devices() -> dict[str, Any]:
@@ -647,15 +807,61 @@ async def _dismiss_safety_notice(target: Target, image: Image.Image) -> tuple[st
     return ('cleared' if gone else 'stuck'), image
 
 
+async def _dismiss_party_play(target: Target, image: Image.Image) -> tuple[str, Image.Image]:
+    """Press REJOIN PARTY on 'Continue Party Play?' when that is what is showing.
+
+    After a cold start or crash recovery, this prompt often appears right after
+    the safety notice (or even right after tapping the map's pokeball) and holds
+    the screen until REJOIN PARTY is tapped.  LEAVE PARTY is never pressed.
+    """
+    point = party_play_rejoin(image)
+    if point is None:
+        return '', image
+    await _press(target, point, image)
+    gone, image = await _settle(target, lambda shot: party_play_rejoin(shot) is None)
+    return ('cleared' if gone else 'stuck'), image
+
+
+async def _dismiss_startup_modals(
+    target: Target, image: Image.Image, shots: Path, stamp: str,
+) -> tuple[bool, Image.Image, list[Step]]:
+    """Clear start-up safety warnings and 'Continue Party Play?' prompts in turn."""
+    steps: list[Step] = []
+    for _ in range(3):
+        outcome, image = await _dismiss_safety_notice(target, image)
+        if outcome:
+            path = _save(image, shots, f'{target.label}-{stamp}-0-safety')
+            steps.append(Step('safety notice', outcome == 'cleared',
+                              'pressed OK on the start-up warning' if outcome == 'cleared'
+                              else 'pressed OK; the start-up warning is still up', path))
+            if outcome == 'stuck':
+                return False, image, steps
+            continue
+        party_outcome, image = await _dismiss_party_play(target, image)
+        if party_outcome:
+            path = _save(image, shots, f'{target.label}-{stamp}-0-party')
+            steps.append(Step('party play', party_outcome == 'cleared',
+                              'pressed REJOIN PARTY on Continue Party Play?'
+                              if party_outcome == 'cleared'
+                              else 'pressed REJOIN PARTY; Continue Party Play? is still up', path))
+            if party_outcome == 'stuck':
+                return False, image, steps
+            continue
+        break
+    return True, image, steps
+
+
 def _home_or_notice(image: Image.Image) -> bool:
     """Whether the game has drawn anything the walk knows how to leave.
 
     The OCR is only reached when both cheap pixel tests fail, which during a
     cold start's splash is every poll -- the price of noticing the safety card
-    the moment it appears rather than after the whole patience budget.
+    or Party Play prompt the moment it appears rather than after the whole
+    patience budget.
     """
     return (on_map(image) or main_menu_open(image)
-            or safety_notice_ok(image) is not None)
+            or safety_notice_ok(image) is not None
+            or party_play_rejoin(image) is not None)
 
 
 async def recover(target: Target, shots: Path, *, dry_run: bool = False) -> list[Step]:
@@ -691,18 +897,17 @@ async def recover(target: Target, shots: Path, *, dry_run: bool = False) -> list
             if not acted:
                 return steps
 
-    # A cold start ends here rather than on the map: one OK stands between the
-    # game and everything this walk does next.  Checked whether or not the
-    # restore above ran, because a game that restarted on its own is found
-    # sitting on the card with nobody having asked it to.
-    outcome, image = await _dismiss_safety_notice(target, image)
-    if outcome:
-        path = _save(image, shots, f'{target.label}-{stamp}-0-safety')
-        steps.append(Step('safety notice', outcome == 'cleared',
-                          'pressed OK on the start-up warning' if outcome == 'cleared'
-                          else 'pressed OK; the start-up warning is still up', path))
-        if outcome == 'stuck':
-            return steps
+    # A cold start ends here rather than on the map: one OK (and, for accounts
+    # in a Party Play session, a REJOIN PARTY prompt) stands between the game
+    # and everything this walk does next.  Checked whether or not the restore
+    # above ran, because a game that restarted on its own is found sitting on
+    # the card with nobody having asked it to.
+    modals_ok, image, modal_steps = await _dismiss_startup_modals(target, image, shots, stamp)
+    steps.extend(modal_steps)
+    if not modals_ok:
+        return steps
+    if modal_steps:
+        path = modal_steps[-1].shot or path
 
     width, height = image.size
 
@@ -720,33 +925,49 @@ async def recover(target: Target, shots: Path, *, dry_run: bool = False) -> list
         steps.append(Step('pokeball', True, 'main menu was already up; skipped', path))
         return steps + await _press_battle(target, image, shots, stamp)
 
-    ball = find_pokeball(image)
-    if ball is None:
-        # No pokeball, no menu and no card: the game is showing something this
-        # walk cannot name, and BALL_KEY is no way out of it.  A mapped point
-        # pressed on an unrecognised screen presses whatever happens to sit
-        # there, and on the GBL card that spot is the X that closes it -- which
-        # is how a phone that had stopped with the card still up got sent to the
-        # map by the walk meant to rescue it.  The runners do blind-tap here, on
-        # purpose: their alternative is stranding a phone mid-run.  This walk
-        # runs between legs, so it can afford to say what it saw and stop.
-        steps.append(Step('pokeball', False,
-                          'no pokeball, main menu or GBL card on screen; '
-                          'leaving this screen alone', path))
-        return steps
-    steps.append(Step('pokeball', True,
-                      f'{ball} found in the picture '
-                      f'(fraction {ball[0] / width:.4f}, {ball[1] / height:.4f})', path))
+    for attempt in range(2):
+        ball = find_pokeball(image)
+        if ball is None:
+            # No pokeball, no menu and no card: the game is showing something this
+            # walk cannot name, and BALL_KEY is no way out of it.  A mapped point
+            # pressed on an unrecognised screen presses whatever happens to sit
+            # there, and on the GBL card that spot is the X that closes it -- which
+            # is how a phone that had stopped with the card still up got sent to the
+            # map by the walk meant to rescue it.  The runners do blind-tap here, on
+            # purpose: their alternative is stranding a phone mid-run.  This walk
+            # runs between legs, so it can afford to say what it saw and stop.
+            steps.append(Step('pokeball', False,
+                              'no pokeball, main menu or GBL card on screen; '
+                              'leaving this screen alone', path))
+            return steps
+        steps.append(Step('pokeball', True,
+                          f'{ball} found in the picture '
+                          f'(fraction {ball[0] / width:.4f}, {ball[1] / height:.4f})', path))
 
-    await _press(target, ball, image)
-    opened, image = await _settle(target, main_menu_open)
-    if not opened:
+        await _press(target, ball, image)
+        opened, image = await _settle(target, main_menu_open)
+        if opened:
+            steps.append(Step('main menu', True, 'main menu is up', None))
+            return steps + await _press_battle(target, image, shots, stamp)
+        # On cold start, 'Continue Party Play?' can pop up right after the safety
+        # notice clears and swallow the pokeball tap.
+        # Clear any newly surfaced modal once and try the pokeball again.
+        if attempt == 0:
+            modals_ok, image, late_steps = await _dismiss_startup_modals(target, image, shots, stamp)
+            steps.extend(late_steps)
+            if late_steps:
+                if not modals_ok:
+                    return steps
+                path = late_steps[-1].shot or path
+                if main_menu_open(image):
+                    steps.append(Step('main menu', True, 'main menu is up', None))
+                    return steps + await _press_battle(target, image, shots, stamp)
+                continue
         steps.append(Step('main menu', False, 'menu never opened',
                           _save(image, shots, f'{target.label}-{stamp}-1-menu')))
         return steps
-    steps.append(Step('main menu', True, 'main menu is up', None))
 
-    return steps + await _press_battle(target, image, shots, stamp)
+    return steps
 
 
 async def _press_battle(

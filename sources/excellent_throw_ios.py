@@ -20,7 +20,7 @@ import math
 from pathlib import Path
 import threading
 import time
-from typing import Any, ContextManager, Iterable, Sequence
+from typing import Callable, Any, ContextManager, Iterable, Sequence
 import urllib.request
 
 import yaml
@@ -404,7 +404,14 @@ def _ball_pixel(rgb: tuple[int, int, int]) -> bool:
     return white or dark or red_panel or blue_panel or yellow_panel
 
 
-def _strong_ball_pixel(rgb: tuple[int, int, int], yellow: bool = True) -> bool:
+def _snow_pixel(rgb: tuple[int, int, int]) -> bool:
+    """The winter scene's blue snow: bright (65,145,222) or rainy/shaded (46,87,146).
+    A Great Ball's paint is (59,85,226): its green stays near its red."""
+    red, green, blue = rgb
+    return blue > 110 and green > red + 35 and blue > green + 20
+
+
+def _strong_ball_pixel(rgb: tuple[int, int, int], yellow: bool = True, snow: bool = False) -> bool:
     """Match painted ball panels without treating a white transition as a ball."""
     red, green, blue = rgb
     high, low = max(rgb), min(rgb)
@@ -413,6 +420,8 @@ def _strong_ball_pixel(rgb: tuple[int, int, int], yellow: bool = True) -> bool:
     red_panel = red > 130 and red > green + 35 and red > blue + 15
     blue_panel = blue > 100 and blue > red + 25 and blue > green + 5
     yellow_panel = yellow and red > 140 and green > 120 and blue < 100 and min(red, green) - blue > 40
+    if snow and _snow_pixel(rgb):
+        return False
     return white or red_panel or blue_panel or yellow_panel
 
 
@@ -465,7 +474,23 @@ def locate_throw_ball(
         # that also shows the encounter's berry and ball buttons.
         if found is not None and locate_encounter_buttons(image) is None:
             found = None
+    if found is None and _snow_floor(frame, viewport):
+        # The winter scene's snow reads as Great Ball blue and swallowed the
+        # whole ball: a Honedge held up the samsung's GBL (22 Dec 2026).
+        found = _locate_throw_ball(frame, viewport, yellow=True, snow=True)
     return found
+
+
+def _snow_floor(frame: Image.Image, viewport: tuple[int, int]) -> bool:
+    """Blue snow lies on both sides of where the ball is held."""
+    width, height = viewport
+    pixels = frame.load()
+    for low, high in ((0.24, 0.30), (0.70, 0.76)):
+        spots = [(x, y) for x in range(round(width * low), round(width * high), 2)
+                 for y in range(round(height * 0.80), round(height * 0.95), 4)]
+        if sum(_snow_pixel(pixels[x, y]) for x, y in spots) < 0.8 * len(spots):
+            return False
+    return True
 
 
 def _gold_floor_above(
@@ -495,13 +520,14 @@ def _locate_throw_ball(
     *,
     yellow: bool,
     dense_only: bool = False,
+    snow: bool = False,
 ) -> BallDetection | None:
     width, height = viewport
     pixels = frame.load()
     left, right = round(width * 0.28), round(width * 0.72)
     top, bottom = round(height * 0.70), height
     row_counts = [
-        (y, sum(_strong_ball_pixel(pixels[x, y], yellow) for x in range(left, right)))
+        (y, sum(_strong_ball_pixel(pixels[x, y], yellow, snow) for x in range(left, right)))
         for y in range(top, bottom)
     ]
     row_minimum = max(8, round(width * 0.03))
@@ -527,7 +553,7 @@ def _locate_throw_ball(
         column_counts = [
             (
                 x,
-                sum(_strong_ball_pixel(pixels[x, y], yellow) for y in range(y_min, y_max + 1)),
+                sum(_strong_ball_pixel(pixels[x, y], yellow, snow) for y in range(y_min, y_max + 1)),
             )
             for x in range(left, right)
         ]
@@ -578,8 +604,26 @@ def _pale_button_pixel(rgb: tuple[int, int, int]) -> bool:
     return max(rgb) - min(rgb) < 42 and 120 < sum(rgb) / 3 < 240
 
 
+def _snow_button_pixel(rgb: tuple[int, int, int]) -> bool:
+    """The same plate over winter snow: (172,203,238) bright or (146,163,189) in rain."""
+    return max(rgb) - min(rgb) < 90 and 155 < sum(rgb) / 3 < 235
+
+
 def locate_encounter_buttons(
     image: Image.Image,
+) -> tuple[list[int], list[int]] | None:
+    """The berry and held-item buttons, on ordinary ground or on blue snow."""
+    found = _encounter_buttons(image, _pale_button_pixel)
+    if found is None:
+        view = (BUTTON_VIEW_WIDTH, max(1, round(BUTTON_VIEW_WIDTH * image.height / image.width)))
+        if _snow_floor(image.convert("RGB").resize(view), view):
+            found = _encounter_buttons(image, _snow_button_pixel)
+    return found
+
+
+def _encounter_buttons(
+    image: Image.Image,
+    pale: Callable[[tuple[int, int, int]], bool],
 ) -> tuple[list[int], list[int]] | None:
     """The berry and held-item buttons in the encounter screen's bottom corners.
 
@@ -602,7 +646,7 @@ def locate_encounter_buttons(
         left, right = int(view_width * x_from), int(view_width * x_to)
         top = int(view_height * 0.70)
         rows = [
-            (y, sum(_pale_button_pixel(pixels[x, y]) for x in range(left, right)))
+            (y, sum(pale(pixels[x, y]) for x in range(left, right)))
             for y in range(top, view_height)
         ]
         candidates: list[tuple[int, int, int]] = []
@@ -613,7 +657,7 @@ def locate_encounter_buttons(
                 (
                     x,
                     sum(
-                        _pale_button_pixel(pixels[x, y])
+                        pale(pixels[x, y])
                         for y in range(y_min, y_max + 1)
                     ),
                 )
@@ -872,6 +916,259 @@ def _ring_mask(frame: Image.Image, viewport: tuple[int, int]) -> Image.Image:
     green_to_yellow = both(above(green, 120), below(blue, 135), above(subtract(green, blue), 35))
     orange_to_red = both(above(red, 140), below(green, 200), below(blue, 130))
     return both(colourful, lighter(green_to_yellow, orange_to_red))
+
+
+# The coloured catch circle at full size lies on top of the white target ring
+# and hides it, so `target_candidates` -- which looks for the white ring --
+# finds nothing, and `_ring_component_seeds` rejects it too: its dilated
+# green/yellow mask runs the circle into the grass and trees behind it.  On
+# 3 and 4 Dec 2026 the SE drew the circle in hold after hold, read "no readable
+# circle" every time, and gave up the lock.  The circle itself is rendered far
+# brighter than any scenery -- lime at G 240-255 over grass at G 170-215 --
+# so a strict "vivid" mask finds it on its own.
+VIVID_RING_FLOOR = 200        # brightest channel of a catch-circle pixel
+VIVID_RING_SPREAD = 130       # brightest minus dimmest channel
+VIVID_RING_BLUE_CEILING = 140  # keeps the pale cyan of water and sky out
+VIVID_RING_TOP = 0.08          # under the status bar
+VIVID_RING_BOTTOM = 0.75       # above the held ball, whose red stripes are vivid too
+VIVID_RING_BINS = 24
+VIVID_RING_MIN_BINS = 10       # of 24: a clipped or occluded circle still shows most of itself
+VIVID_RING_MIN_RADIUS = 12
+VIVID_RING_MAX_RADIUS_WIDTH = 0.30
+VIVID_RING_TOLERANCE = 3.0     # px off the fitted circle still counted as on it
+# A circle read as full size with no target in sight has to be target-sized.
+# True targets measured 45 and up over 168 frames (MINIMUM_TARGET_RADIUS_WIDTH);
+# the sunlit tree crown fitted arcs of 13-31 on the SE's 4 Dec frames.
+VIVID_FULL_RING_MIN_WIDTH = 0.12
+# No coloured circle is bigger than the target it shrinks inside.  A reading
+# above this is the full-size circle lying over its target, measured on its
+# outer edge, or scenery: the SE "read" 42/38 and 40/35 through thirty holds
+# on 3 Dec and never converged.  Either way the shrink loop cannot use it; the
+# vivid read below measures the circle on its own instead.
+MAXIMUM_RING_RATIO = 1.05
+
+
+def _vivid_ring_mask(frame: Image.Image) -> Image.Image:
+    red, green, blue = frame.convert("RGB").split()
+    lighter, darker, subtract = ImageChops.lighter, ImageChops.darker, ImageChops.subtract
+    high = lighter(lighter(red, green), blue)
+    low = darker(darker(red, green), blue)
+    bright = high.point(lambda value: 255 if value >= VIVID_RING_FLOOR else 0)
+    spread = subtract(high, low).point(lambda value: 255 if value >= VIVID_RING_SPREAD else 0)
+    not_blue = blue.point(lambda value: 255 if value <= VIVID_RING_BLUE_CEILING else 0)
+    return ImageChops.multiply(ImageChops.multiply(bright, spread), not_blue)
+
+
+def _fit_circle(points: Sequence[tuple[int, int]]) -> tuple[float, float, float] | None:
+    """Least-squares (Kasa) circle through `points`: centre x, centre y, radius."""
+    count = len(points)
+    if count < 3:
+        return None
+    sx = sy = sxx = syy = sxy = sxz = syz = sz = 0.0
+    for x, y in points:
+        z = x * x + y * y
+        sx += x
+        sy += y
+        sxx += x * x
+        syy += y * y
+        sxy += x * y
+        sxz += x * z
+        syz += y * z
+        sz += z
+    # Solve [sxx sxy sx; sxy syy sy; sx sy n] [a b c] = [-sxz -syz -sz].
+    m = [[sxx, sxy, sx, -sxz], [sxy, syy, sy, -syz], [sx, sy, float(count), -sz]]
+    for column in range(3):
+        pivot = max(range(column, 3), key=lambda row: abs(m[row][column]))
+        if abs(m[pivot][column]) < 1e-9:
+            return None
+        m[column], m[pivot] = m[pivot], m[column]
+        for row in range(3):
+            if row != column:
+                factor = m[row][column] / m[column][column]
+                for k in range(column, 4):
+                    m[row][k] -= factor * m[column][k]
+    a, b, c = (m[row][3] / m[row][row] for row in range(3))
+    center_x, center_y = -a / 2, -b / 2
+    squared = center_x * center_x + center_y * center_y - c
+    if squared <= 0:
+        return None
+    return center_x, center_y, math.sqrt(squared)
+
+
+def vivid_catch_rings(
+    image: Image.Image, viewport: tuple[int, int]
+) -> list[RingCandidate]:
+    """Coloured catch circles found from their own vivid pixels, best first.
+
+    Works where the target-ring search cannot: with the circle at full size
+    over the target, partly off the screen edge, or crossing green scenery.
+    Each connected arc gets a circle fitted to it; the circle that the most
+    vivid pixels agree with, around the most of its circumference, wins.
+    """
+    width, height = viewport
+    frame = image.convert("RGB").resize((width, height))
+    top, bottom = round(height * VIVID_RING_TOP), round(height * VIVID_RING_BOTTOM)
+    mask = _vivid_ring_mask(frame.crop((0, top, width, bottom)))
+    mask_pixels = mask.load()
+    band_height = bottom - top
+    points = [
+        (index % width, index // width + top)
+        for index, value in enumerate(mask.getdata())
+        if value
+    ]
+    if len(points) < 30:
+        return []
+    # Arcs, joined across the small gaps the Pokemon's outline leaves.
+    joined = mask.filter(ImageFilter.MaxFilter(3)).load()
+    visited: set[tuple[int, int]] = set()
+    components: list[list[tuple[int, int]]] = []
+    for x, y in points:
+        start = (x, y - top)
+        if start in visited:
+            continue
+        visited.add(start)
+        queue = deque([start])
+        members: list[tuple[int, int]] = []
+        while queue:
+            cx, cy = queue.popleft()
+            if mask_pixels[cx, cy]:
+                members.append((cx, cy + top))
+            for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                if (
+                    0 <= nx < width and 0 <= ny < band_height
+                    and (nx, ny) not in visited and joined[nx, ny]
+                ):
+                    visited.add((nx, ny))
+                    queue.append((nx, ny))
+        if len(members) >= 20:
+            components.append(members)
+    largest = width * VIVID_RING_MAX_RADIUS_WIDTH
+
+    def judged(circle: tuple[float, float, float]) -> RingCandidate | None:
+        center_x, center_y, radius = circle
+        if not VIVID_RING_MIN_RADIUS <= radius <= largest:
+            return None
+        bins = [0] * VIVID_RING_BINS
+        on_circle = inside = 0
+        for x, y in points:
+            distance = math.hypot(x - center_x, y - center_y)
+            if distance < radius - 2 * VIVID_RING_TOLERANCE:
+                inside += 1
+            elif abs(distance - radius) <= VIVID_RING_TOLERANCE:
+                on_circle += 1
+                angle = math.atan2(y - center_y, x - center_x)
+                bins[int((angle + math.pi) / (2 * math.pi) * VIVID_RING_BINS) % VIVID_RING_BINS] = 1
+        covered = sum(bins)
+        if covered < VIVID_RING_MIN_BINS or on_circle < 2 * math.pi * radius * 0.25:
+            return None
+        # The circle is a line.  A sunlit orange tree crown against the sky
+        # fits an arc too, but it is solid behind the arc (SE, 4 Dec).
+        if inside > on_circle:
+            return None
+        return RingCandidate(covered / VIVID_RING_BINS, round(center_x), round(center_y), round(radius))
+
+    found: list[RingCandidate] = []
+    for members in components:
+        circle = _fit_circle(members)
+        if circle is None:
+            continue
+        candidate = judged(circle)
+        if candidate is None:
+            continue
+        # Refit on every vivid pixel near this circle, other arcs included.
+        near = [
+            (x, y) for x, y in points
+            if abs(math.hypot(x - circle[0], y - circle[1]) - circle[2]) <= VIVID_RING_TOLERANCE * 2
+        ]
+        refit = _fit_circle(near)
+        if refit is not None:
+            candidate = judged(refit) or candidate
+        if not any(
+            abs(candidate.center_x - other.center_x) <= 3
+            and abs(candidate.center_y - other.center_y) <= 3
+            and abs(candidate.radius - other.radius) <= 3
+            for other in found
+        ):
+            found.append(candidate)
+    found.sort(key=lambda item: item.score, reverse=True)
+    return found
+
+
+def vivid_catch_ring(
+    image: Image.Image, viewport: tuple[int, int]
+) -> RingCandidate | None:
+    rings = vivid_catch_rings(image, viewport)
+    return rings[0] if rings else None
+
+
+def _clipped_target_score(
+    pixels: Any, center_x: int, center_y: int, radius: int, width: int, height: int
+) -> float:
+    """`_target_circle_score` over only the part of the ring that is on screen."""
+    inner = middle = outer = 0.0
+    seen = 0
+    for cosine, sine in zip(ANGLE_COS, ANGLE_SIN):
+        locations = (
+            (round(center_x + (radius - 4) * cosine), round(center_y + (radius - 4) * sine)),
+            (round(center_x + radius * cosine), round(center_y + radius * sine)),
+            (round(center_x + (radius + 4) * cosine), round(center_y + (radius + 4) * sine)),
+        )
+        if any(not (0 <= x < width and 0 <= y < height) for x, y in locations):
+            continue
+        seen += 1
+        inner += _target_pixel(pixels[locations[0][0], locations[0][1]])
+        middle += _target_pixel(pixels[locations[1][0], locations[1][1]])
+        outer += _target_pixel(pixels[locations[2][0], locations[2][1]])
+    if seen < len(ANGLE_COS) * 0.6:
+        return 0.0
+    coverage = middle / seen
+    contrast = (middle - (inner + outer) / 2) / seen
+    return coverage * 0.7 + max(0.0, contrast) * 0.8
+
+
+def vivid_ring_lock(
+    image: Image.Image, prior: RingLock | None, viewport: tuple[int, int]
+) -> RingLock | None:
+    """A ring reading built on `vivid_catch_ring`, for frames the target search misses.
+
+    The white target is looked for just outside the coloured circle, allowing
+    for the screen edge.  Where it is not there, the coloured circle is lying
+    on top of it: the circle is at full size, and the reading is 1.0 -- unless
+    an earlier reading at the same place already measured the target.
+    """
+    width, height = viewport
+    # A target is never smaller than this (see MINIMUM_TARGET_RADIUS_WIDTH), so
+    # a smaller circle with no target around it is not a reading at all.
+    smallest = round(width * MINIMUM_TARGET_RADIUS_WIDTH)
+    rings = vivid_catch_rings(image, viewport)
+    if not rings:
+        return None
+    frame = image.convert("RGB").resize((width, height))
+    pixels = frame.load()
+    for ring in rings:
+        best_score, best_radius = 0.0, 0
+        for radius in range(
+            max(smallest, ring.radius + 5), round(width * VIVID_RING_MAX_RADIUS_WIDTH) + 1
+        ):
+            score = _clipped_target_score(
+                pixels, ring.center_x, ring.center_y, radius, width, height
+            )
+            if score > best_score:
+                best_score, best_radius = score, radius
+        if best_score >= 0.6:
+            return RingLock(ring.center_x, ring.center_y, best_radius, ring.radius, best_score)
+        if (
+            prior is not None
+            and abs(prior.center_x - ring.center_x) <= round(width * 0.12)
+            and abs(prior.center_y - ring.center_y) <= round(height * 0.15)
+            and ring.radius <= prior.maximum_radius * MAXIMUM_RING_RATIO
+        ):
+            return RingLock(
+                ring.center_x, ring.center_y, prior.maximum_radius, ring.radius, ring.score
+            )
+        if ring.radius >= round(width * VIVID_FULL_RING_MIN_WIDTH):
+            return RingLock(ring.center_x, ring.center_y, ring.radius, ring.radius, ring.score)
+    return None
 
 
 def _circle_score(
@@ -1999,8 +2296,14 @@ def measure_ring(
                     target.score,
                 )
                 measured = fast_current_ring(image, seed, viewport)
+                if measured is not None and measured.ratio > MAXIMUM_RING_RATIO:
+                    measured = None
                 if measured is not None:
                     break
+        if measured is not None and measured.ratio > MAXIMUM_RING_RATIO:
+            measured = None
+        if measured is None:
+            measured = vivid_ring_lock(image, prior, viewport)
         if measured is not None:
             return measured
     return None

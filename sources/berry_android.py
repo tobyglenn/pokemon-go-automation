@@ -108,6 +108,11 @@ SWIPE_RETRIES   = 3
 SWIPE_MS        = 150
 IDLE_TURNS      = 4     # swipes in a row showing nothing new = the whole gym
 MAX_TURNS_PER_DEFENDER = 3   # the carousel revisits cards, so allow slack
+# A seen defender that still shows a berry is fed again at most this often.
+# The OnePlus re-fed one Blissey gym's defenders 20+ times, ten taps a time on
+# a greyed-out disc, and every recheck reset the idle count: 50 min on one
+# gym while every other phone waited (6 Dec 2026, 18:14-19:0x).
+MAX_RECHECKS = 2
 
 # This script lives in platform-tools, so prefer the adb binary next to it.
 SWIPE_PROFILES = ((1.0, 150), (0.78, 250), (0.60, 400))
@@ -368,19 +373,30 @@ async def wait(seconds: float, use_modifier: bool = True):
 
 
 async def screencap_raw(device: DeviceAsyncWrapper):
-    """Grabs the raw framebuffer via `adb exec-out screencap`.
+    """Grabs the screen via `adb exec-out screencap`.
 
     Returns (width, height, offset, data), or None if the screen can't be read.
+    A raw framebuffer that will not survive the wire is read as a PNG instead,
+    and the phone keeps to that for the rest of the run.
     """
-    data = await android_common.capture_screen(
+    return await android_common.capture_frame(
         device, ADB_BINARY, SCREENCAP_TIMEOUT,
         lambda: print(f'    Screen read timed out after {SCREENCAP_TIMEOUT}s'))
-    return None if data is None else android_common.parse_framebuffer(data)
 
 
 def band_of(device: DeviceAsyncWrapper, key: str, fallback: tuple[int, int]) -> tuple[float, float]:
-    """This device's vertical band for `key`, as fractions of the screen."""
+    """This device's vertical band for `key`, as fractions of the screen.
+
+    The value in the config is PER-MILLE of the screen height. A pixel value
+    written here asks for a row far below the bottom of the frame, and the
+    first pixel read off it raised "index out of range" with nothing to say
+    about which of the two band keys was wrong.  Say so instead.
+    """
     y0, y1 = device.config.get(key, fallback)
+    if not 0 <= y0 < y1 <= 1000:
+        raise AutoBerryError(
+            f'{key} is per-mille of the screen height, so it needs '
+            f'0 < lower < upper <= 1000; this file has [{y0}, {y1}]')
     return y0 / 1000, y1 / 1000
 
 
@@ -762,6 +778,9 @@ PICKER_CELL  = 0.085                    # half-box, share of screen width
 # not, whatever the reason -- and it fails towards not feeding.
 PICKER_ORDER = ('razz', 'nanab', 'pinap', 'golden', 'silver')
 PICKER_SHEET_LIGHT = 195   # the sheet is near-white the whole way across
+PICKER_SHEET_DIM_LIGHT = 165  # dimmed modal sheet behind an already-active berry (razr, 23 Dec)
+PICKER_SHEET_MAX_SPREAD = 22  # neutral grey/white; rejects bright blue winter snow
+PICKER_SHEET_EDGE_JUMP = 40   # sharp jump from the darkened backdrop above the sheet
 PICKER_SHEET_HITS  = 19    # of 20 columns sampled, to call a row part of it
 PICKER_SLOT_INK    = 0.15  # less coloured area than this and the slot is empty
 PICKER_SLOT_SHEET  = 0.15  # and this much bare sheet, or the box is off it
@@ -812,17 +831,35 @@ PICKER_OPEN_TRIES = 5
 
 
 def picker_sheet_top(width: int, height: int, offset: int, data: bytes) -> int | None:
-    """The first row of the picker sheet, or None if no sheet is up."""
-    for y in range(height * 55 // 100, height):
+    """The first row of the picker sheet, or None if no sheet is up.
+
+    Requires a neutral grey/white row with a sharp jump from the darkened
+    backdrop above it. That catches both normal white sheets and the dimmed
+    sheet shown behind an already-active berry (RGB ~185 on razr, 23 Dec 2026)
+    while rejecting bright blue winter snow backgrounds.
+    """
+    start = max(4, height * 55 // 100)
+    for y in range(start, height):
         light = 0
+        row_sum = 0
         for step in range(20):
             x = width * (10 + step * 4) // 100
             i = offset + (y * width + x) * 4
-            light += (data[i] > PICKER_SHEET_LIGHT
-                      and data[i + 1] > PICKER_SHEET_LIGHT
-                      and data[i + 2] > PICKER_SHEET_LIGHT)
+            r, g, b = data[i], data[i + 1], data[i + 2]
+            light += (
+                min(r, g, b) >= PICKER_SHEET_DIM_LIGHT
+                and max(r, g, b) - min(r, g, b) <= PICKER_SHEET_MAX_SPREAD
+            )
+            row_sum += r + g + b
         if light >= PICKER_SHEET_HITS:
-            return y
+            ya = y - 4
+            above_sum = 0
+            for step in range(20):
+                x = width * (10 + step * 4) // 100
+                i = offset + (ya * width + x) * 4
+                above_sum += data[i] + data[i + 1] + data[i + 2]
+            if (row_sum - above_sum) / 60.0 >= PICKER_SHEET_EDGE_JUMP:
+                return y
     return None
 
 
@@ -1285,19 +1322,24 @@ async def berry_process_one(device: DeviceAsyncWrapper) -> int:
     # Hence: go idle in one direction, turn round and sweep the other before
     # calling the gym done.
     seen: list[list[bool]] = []
+    rechecks: dict[int, int] = {}
     idle = 0
     reverse = False
     swept_back = False
     for _ in range(MAX_DEFENDERS * MAX_TURNS_PER_DEFENDER * 2):
         card = await card_fingerprint(device)
 
-        already_seen = card is not None and any(cards_match(card, s) for s in seen)
+        match = next((i for i, s in enumerate(seen) if card is not None and cards_match(card, s)), None)
+        already_seen = match is not None
         should_feed = not already_seen
         if already_seen:
-            if await berry_offered(device) is None:
+            if rechecks.get(match, 0) >= MAX_RECHECKS:
+                idle += 1
+            elif await berry_offered(device) is None:
                 idle += 1
             else:
                 should_feed = True
+                rechecks[match] = rechecks.get(match, 0) + 1
                 log(device, ' Previously seen defender still offers a berry; feeding again')
         if should_feed:
             # An unreadable card is fed but not recorded: better a defender fed
@@ -1314,7 +1356,9 @@ async def berry_process_one(device: DeviceAsyncWrapper) -> int:
                 log(device, f'Defender {n}: feeding')
             count, stop, chosen = await feed_defender(device, chosen, budget)
             log(device, f'  sent {count} feed attempt{"" if count == 1 else "s"}')
-            if already_seen and count == 0:
+            if already_seen:
+                # A recheck is not a new defender: it never restarts the
+                # search for unseen ones.
                 idle += 1
             else:
                 idle = 0
@@ -1506,7 +1550,7 @@ async def berry_process_gyms(device: DeviceAsyncWrapper) -> int:
     return total
 
 
-async def berry_process(devices: list[DeviceAsyncWrapper]):
+async def berry_process(devices: list[DeviceAsyncWrapper]) -> list[str]:
     """Feeds each device's gym at once.
 
     Concurrently rather than one phone after another: most of a run is waiting
@@ -1515,17 +1559,25 @@ async def berry_process(devices: list[DeviceAsyncWrapper]):
 
     Each device is isolated. One phone not being on a feeding screen, or losing
     its cable, leaves the others feeding and is reported per device at the end.
+
+    Returns the phones that stopped with an error. A phone that died mid-gym
+    was not fed, and the caller has to be able to say so: the starter's gym
+    step counts a fed gym by this worker's exit status, and a crash that exits
+    zero was reported as four gyms fed on a phone that fed none.
     """
     results = await asyncio.gather(*(berry_process_gyms(d) for d in devices),
                                    return_exceptions=True)
     print()
+    stopped = []
     for device, result in zip(devices, results):
         if isinstance(result, KeyboardInterrupt):
             raise result
         if isinstance(result, BaseException):
             log(device, 'stopped:', ' '.join(map(str, result.args)) or repr(result))
+            stopped.append(getattr(device, 'label', None) or device.serial)
         else:
             log(device, f'processed {result} defender(s)')
+    return stopped
 
 
 async def get_config(device: DeviceAsyncWrapper) -> CONFIG:
@@ -1564,16 +1616,18 @@ async def setup() -> list[DeviceAsyncWrapper]:
     return ready
 
 
-def run_go(devices: list[DeviceAsyncWrapper]):
-    """One pass over every phone's gym."""
+def run_go(devices: list[DeviceAsyncWrapper]) -> list[str]:
+    """One pass over every phone's gym. Returns the phones that stopped."""
     print(f'\nFeeding up to {MAX_DEFENDERS} defenders on {len(devices)} device(s)'
           ' (Ctrl+C to cancel)...')
     try:
-        asyncio.run(berry_process(devices))
+        return asyncio.run(berry_process(devices))
     except KeyboardInterrupt:
         print('\nCancelled.')
+        return []
     except AutoBerryError as e:
         print('\n'.join(map(str, e.args)))
+        return ['this run']
 
 
 def interface(auto_go: bool = True):
@@ -1601,12 +1655,14 @@ def interface(auto_go: bool = True):
     # pass. Start with --no-go to get the prompt first, which is the only way to
     # set a spend cap before anything is spent.
     if auto_go:
-        run_go(devices)
+        stopped = run_go(devices)
+    else:
+        stopped = []
 
     while True:
         i = input('\n> ').strip()
         if i in ('q', 'quit', 'exit'):
-            return
+            return stopped
         if i.startswith('spend'):
             arg = i[5:].strip()
             if not arg:
@@ -1653,19 +1709,26 @@ def interface(auto_go: bool = True):
             print('Delay modifier:', SLEEP_MODIFIER)
             continue
         if i in ('go', 'g', ''):
-            run_go(devices)
+            stopped += run_go(devices)
             continue
         print('Unknown command.')
 
 
 def main():
     try:
-        interface(auto_go='--no-go' not in sys.argv)
+        stopped = interface(auto_go='--no-go' not in sys.argv)
     except AutoBerryError as e:
         print('\n'.join(map(str, e.args)))
         exit(1)
     except (KeyboardInterrupt, EOFError):
         print()
+        exit(0)
+    if stopped:
+        # A phone that stopped was not fed. The exit status is what tells the
+        # starter's gym step whether this gym was fed or only visited.
+        print(f'{len(stopped)} phone(s) stopped without being fed: '
+              + ', '.join(stopped))
+        exit(1)
 
 
 if __name__ == "__main__":

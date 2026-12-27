@@ -14,8 +14,10 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from collections import deque
@@ -23,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import excellent_throw_android
+from . import config_paths, excellent_throw_android
 
 
 @dataclass(frozen=True)
@@ -147,7 +149,7 @@ class SolTuner:
         self.device = device
         self.run_dir = run_dir
         self.every = max(1, every)
-        self.runner = runner or run_sol
+        self.runner = runner or run_ai
         self.journal: deque[dict[str, Any]] = deque(maxlen=REVIEW_ENCOUNTERS)
         self.encounters = 0
         self.pending: dict[str, float] | None = None
@@ -207,6 +209,8 @@ class SolTuner:
         return PROMPT.format(knobs=knobs, journal=journal)
 
     def _review(self, prompt: str, values: dict[str, float]) -> None:
+        if self.runner is run_ai and configured_backend() == "off":
+            return
         try:
             answer = self.runner(prompt)
         except Exception as exc:  # a failed review must never stop the catching
@@ -228,8 +232,89 @@ class SolTuner:
             handle.write(f"--- {time.strftime('%H:%M:%S')} ---\n{text}\n")
 
 
+AI_BACKEND_ORDER = ("codex", "claude", "sol", "gemini")
+AI_BACKEND_TITLES: dict[str, str] = {
+    "auto": "Auto (first installed CLI)",
+    "codex": "ChatGPT / OpenAI Codex CLI",
+    "claude": "Claude Code (Anthropic)",
+    "sol": "OpenAI Sol CLI",
+    "gemini": "Gemini CLI",
+    "off": "Off (deterministic only)",
+}
+
+
+def _find_cli(name: str, extra_paths: tuple[Path, ...] = ()) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in extra_paths:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def backend_binary(name: str) -> str | None:
+    home = Path.home()
+    candidates: dict[str, tuple[Path, ...]] = {
+        "codex": (Path("/opt/homebrew/bin/codex"), Path("/usr/local/bin/codex"), home / ".local/bin/codex"),
+        "claude": (home / ".local/bin/claude", Path("/opt/homebrew/bin/claude"), Path("/usr/local/bin/claude")),
+        "sol": (home / ".local/bin/sol", Path("/opt/homebrew/bin/sol")),
+        "gemini": (Path("/opt/homebrew/bin/gemini"), Path("/usr/local/bin/gemini"), home / ".local/bin/gemini"),
+    }
+    if name not in candidates:
+        return None
+    return _find_cli(name, candidates[name])
+
+
+def available_backends() -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for key in AI_BACKEND_ORDER:
+        binary = backend_binary(key)
+        rows.append(
+            {
+                "id": key,
+                "title": AI_BACKEND_TITLES[key],
+                "available": binary is not None,
+                "path": binary,
+            }
+        )
+    return rows
+
+
+def configured_backend() -> str:
+    env_choice = os.environ.get("POGO_AI_BACKEND", "").strip().lower()
+    if env_choice in AI_BACKEND_TITLES:
+        return env_choice
+    bridge_cfg = config_paths.private_config_dir() / "fleet-bridge.json"
+    if bridge_cfg.is_file():
+        try:
+            raw = json.loads(bridge_cfg.read_text(encoding="utf-8"))
+            choice = str(raw.get("ai_backend") or "").strip().lower()
+            if choice in AI_BACKEND_TITLES:
+                return choice
+        except (OSError, ValueError):
+            pass
+    return "auto"
+
+
+def resolve_backend(requested: str | None = None) -> str:
+    choice = (requested or configured_backend()).strip().lower()
+    if choice == "off":
+        raise RuntimeError("AI backend is disabled (set to off)")
+    if choice == "auto":
+        for candidate in AI_BACKEND_ORDER:
+            if backend_binary(candidate):
+                return candidate
+        raise RuntimeError(
+            "No AI CLI installed (checked codex, claude, sol, gemini); install one or switch AI backend to Off."
+        )
+    if choice not in AI_BACKEND_ORDER:
+        raise RuntimeError(f"Unknown AI backend: {choice!r}")
+    return choice
+
+
 def run_sol(prompt: str) -> str:
-    binary = shutil.which("sol") or str(Path.home() / ".local/bin/sol")
+    binary = backend_binary("sol") or str(Path.home() / ".local/bin/sol")
     result = subprocess.run(
         [binary, "--no-stream", prompt],
         capture_output=True, text=True, timeout=SOL_TIMEOUT,
@@ -237,3 +322,59 @@ def run_sol(prompt: str) -> str:
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip()[-300:] or f"sol exited {result.returncode}")
     return result.stdout
+
+
+def run_codex(prompt: str) -> str:
+    binary = backend_binary("codex")
+    if not binary:
+        raise RuntimeError("codex CLI not found")
+    with tempfile.NamedTemporaryFile(prefix="pogo-codex-", suffix=".txt", delete=False) as tmp:
+        out_path = Path(tmp.name)
+    try:
+        result = subprocess.run(
+            [binary, "exec", "--skip-git-repo-check", "-s", "read-only", "-o", str(out_path), prompt],
+            capture_output=True, text=True, timeout=SOL_TIMEOUT, stdin=subprocess.DEVNULL,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip()[-300:] or f"codex exited {result.returncode}")
+        reply = out_path.read_text(encoding="utf-8", errors="replace").strip() if out_path.is_file() else ""
+        return reply or result.stdout
+    finally:
+        out_path.unlink(missing_ok=True)
+
+
+def run_claude(prompt: str) -> str:
+    binary = backend_binary("claude")
+    if not binary:
+        raise RuntimeError("claude CLI not found")
+    result = subprocess.run(
+        [binary, "-p", "--no-session-persistence", "--tools", "", prompt],
+        capture_output=True, text=True, timeout=SOL_TIMEOUT, stdin=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip()[-300:] or f"claude exited {result.returncode}")
+    return result.stdout
+
+
+def run_gemini(prompt: str) -> str:
+    binary = backend_binary("gemini")
+    if not binary:
+        raise RuntimeError("gemini CLI not found")
+    result = subprocess.run(
+        [binary, "-p", prompt],
+        capture_output=True, text=True, timeout=SOL_TIMEOUT, stdin=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip()[-300:] or f"gemini exited {result.returncode}")
+    return result.stdout
+
+
+def run_ai(prompt: str, backend: str | None = None) -> str:
+    selected = resolve_backend(backend)
+    runners = {
+        "codex": run_codex,
+        "claude": run_claude,
+        "sol": run_sol,
+        "gemini": run_gemini,
+    }
+    return runners[selected](prompt)

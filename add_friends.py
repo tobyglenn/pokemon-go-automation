@@ -7,6 +7,7 @@ import argparse
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 import io
 import json
 import os
@@ -23,7 +24,7 @@ import xml.etree.ElementTree as ET
 
 from PIL import Image
 
-from sources import config_paths, fleet_entrypoint, pokemon_fleet
+from sources import config_paths, fleet_entrypoint, gbl_home_recovery, gbl_vision, pokemon_fleet
 
 
 ROOT = Path(__file__).resolve().parent
@@ -37,6 +38,12 @@ PUBLIC_CODE_PATTERN = re.compile(
     r'data-friend-code=["\']([^"\']+)["\']', re.IGNORECASE
 )
 DEFAULT_REQUEST_TIMEOUT = 45.0
+RESULT_WAIT_SECONDS = 18.0
+CONFIRM_STALE_RETRY_SECONDS = 2.5
+ALREADY_INVITED_SKIP_THRESHOLD = 3
+ALREADY_INVITED_INITIAL_STRIDE = 25
+ALREADY_INVITED_MAX_STRIDE = 100
+MAX_CONSECUTIVE_TIMEOUTS = 3
 # Pokémon GO pins a close "X" disc over the bottom of the Add Friend page while
 # the content scrolls underneath it. A trainer field resting below this share of
 # the screen sits under that disc: tapping it closes the page instead of opening
@@ -63,6 +70,20 @@ class FriendAutomationCancelled(FriendAutomationError):
 class ImagePoint:
     x: int
     y: int
+
+
+class RequestOutcome(str, Enum):
+    SENT = "sent"
+    ALREADY_INVITED = "already_invited"
+    CODE_REJECTED = "code_rejected"
+    ACCOUNT_LIMIT = "account_limit"
+    TRANSIENT_TIMEOUT = "transient_timeout"
+
+
+@dataclass(frozen=True)
+class RequestResult:
+    outcome: RequestOutcome
+    detail: str = ""
 
 
 def normalize_code(value: str) -> str:
@@ -102,13 +123,18 @@ def fetch_public_codes(
     url: str,
     cache_path: Path = DEFAULT_CACHE,
     minimum_count: int = 1,
+    skip_codes: Optional[set[str]] = None,
+    start_page: int = 1,
+    max_pages: int = 100,
 ) -> list[str]:
     codes: list[str] = []
     seen: set[str] = set()
+    known = skip_codes or set()
+    unseen_count = 0
     refresh_error: Optional[Exception] = None
 
     try:
-        for page in range(1, 101):
+        for page in range(max(1, start_page), max(1, start_page) + max(1, max_pages)):
             page_url = _page_url(url, page)
             request = Request(
                 page_url,
@@ -129,24 +155,26 @@ def fetch_public_codes(
                 break
             seen.update(new_codes)
             codes.extend(new_codes)
-            if len(codes) >= minimum_count:
+            unseen_count += sum(1 for code in new_codes if code not in known)
+            if unseen_count >= minimum_count:
                 break
 
         if not codes:
             raise FriendAutomationError(f"No 12-digit trainer codes found at {url}")
 
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(
-            json.dumps(
-                {
-                    "source": url,
-                    "fetched_at": datetime.now(timezone.utc).isoformat(),
-                    "codes": codes,
-                },
-                indent=2,
+        if start_page == 1:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(
+                json.dumps(
+                    {
+                        "source": url,
+                        "fetched_at": datetime.now(timezone.utc).isoformat(),
+                        "codes": codes,
+                    },
+                    indent=2,
+                )
+                + "\n"
             )
-            + "\n"
-        )
         return codes
     except (OSError, ValueError, FriendAutomationError) as exc:
         refresh_error = exc
@@ -518,12 +546,16 @@ class History:
                 and re.fullmatch(r"\d{12}", str(record.get("code")))
             }
 
-    def record(self, identifier: str, code: str) -> None:
+    def record(self, identifier: str, code: str, *, status: str = "sent") -> None:
         with self._lock:
             records = self.data["devices"].setdefault(identifier, [])
-            records.append(
-                {"code": code, "sent_at": datetime.now(timezone.utc).isoformat()}
-            )
+            entry: dict[str, str] = {
+                "code": code,
+                "sent_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if status != "sent":
+                entry["status"] = status
+            records.append(entry)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_suffix(".tmp")
             temporary.write_text(json.dumps(self.data, indent=2) + "\n")
@@ -1106,7 +1138,74 @@ def _locate_field(
     return image, None
 
 
+def _ocr_boxes(image: Image.Image) -> list[gbl_vision.OCRBox]:
+    try:
+        return gbl_vision.recognize(image)
+    except Exception:
+        return []
+
+
+def _find_ocr_box(
+    boxes: Sequence[gbl_vision.OCRBox],
+    phrase: str,
+    *,
+    exact: bool = False,
+    y_min: float = 0.0,
+    y_max: float = 1.0,
+    image_height: int = 0,
+) -> Optional[gbl_vision.OCRBox]:
+    wanted = gbl_vision.normalize(phrase)
+    for box in boxes:
+        if image_height > 0:
+            share = box.center_y / image_height
+            if not (y_min <= share <= y_max):
+                continue
+        text = gbl_vision.normalize(box.text)
+        if text == wanted or (not exact and wanted in text):
+            return box
+    return None
+
+
+def _box_point(box: gbl_vision.OCRBox) -> ImagePoint:
+    return ImagePoint(x=int(round(box.center_x)), y=int(round(box.center_y)))
+
+
+def _find_close_disc(image: Image.Image) -> Optional[ImagePoint]:
+    from sources import starter as starter_mod
+
+    point = starter_mod.close_button(image)
+    if point is None and gbl_home_recovery.main_menu_open(image):
+        point = starter_mod.main_menu_close_button(image)
+    if point is None:
+        return None
+    return ImagePoint(x=int(point[0]), y=int(point[1]))
+
+
+def _open_trainer_code_from_add_friend(
+    controller: FriendController,
+    image: Image.Image,
+) -> tuple[Image.Image, Optional[ImagePoint]]:
+    """After tapping ADD FRIEND, locate the trainer field (switching off QR CODE tab via OCR if needed)."""
+    if _dismiss_small_dialog(controller, image):
+        image = controller.screenshot()
+    image, field = _locate_field(controller, image, on_entry_page=True)
+    if field is not None:
+        return image, field
+    boxes = _ocr_boxes(image)
+    tab = _find_ocr_box(boxes, "trainer code", y_max=0.22, image_height=image.height)
+    if tab is not None:
+        print(f"[{controller.label}] switching to TRAINER CODE tab", flush=True)
+        controller.tap(_box_point(tab), image)
+        time.sleep(1.0)
+        image = controller.screenshot()
+        return _locate_field(controller, image, on_entry_page=True)
+    return image, None
+
+
 def prepare_entry_screen(controller: FriendController) -> tuple[Image.Image, ImagePoint]:
+    """Reach the Add Friend -> Trainer Code input screen safely from Map, Profile, Friends, or modals."""
+    from sources import starter as starter_mod
+
     image = controller.screenshot()
     try:
         if _dismiss_small_dialog(controller, image):
@@ -1130,108 +1229,93 @@ def prepare_entry_screen(controller: FriendController) -> tuple[Image.Image, Ima
             controller.cancel_input()
             time.sleep(1)
             image = controller.screenshot()
-    width, height = image.size
-    trainer_tab = ImagePoint(x=round(width * 0.28), y=round(height * 0.055))
-    friends_tab_btn = ImagePoint(x=round(width * 0.50), y=round(height * 0.055))
 
-    # Step 1: Direct trainer field check
-    image, field = _locate_field(controller, image)
-    if field is not None:
-        return image, field
+    close_attempts = 0
+    avatar_attempts = 0
 
-    # Step 2: Check if on Friends list tab -> tap ADD FRIEND button
-    add_friend = find_add_friend_button(image)
-    if add_friend is not None:
-        print(f"[{controller.label}] opening Add Friend from Friends list", flush=True)
-        controller.tap(add_friend, image)
-        time.sleep(1.8)
-        image = controller.screenshot()
-        if _dismiss_small_dialog(controller, image):
+    for _step in range(7):
+        # 1. Already on Add Friend -> Trainer Code entry page? (Never scroll the map.)
+        on_overworld = gbl_home_recovery.on_map(image)
+        if not on_overworld:
+            image, field = _locate_field(controller, image)
+            if field is not None:
+                return image, field
+
+        boxes = _ocr_boxes(image)
+        width, height = image.size
+
+        # 2. On Add Friend -> QR CODE tab? Switch cleanly via Vision OCR.
+        trainer_tab = _find_ocr_box(boxes, "trainer code", y_max=0.22, image_height=height)
+        qr_tab = _find_ocr_box(boxes, "qr code", y_max=0.22, image_height=height)
+        if trainer_tab is not None and qr_tab is not None:
+            print(f"[{controller.label}] switching to TRAINER CODE tab", flush=True)
+            controller.tap(_box_point(trainer_tab), image)
+            time.sleep(1.0)
             image = controller.screenshot()
+            image, field = _locate_field(controller, image, on_entry_page=True)
+            if field is not None:
+                return image, field
+            continue
 
-        image, field = _locate_field(controller, image, on_entry_page=True)
-        if field is not None:
-            return image, field
+        # 3. On Friends list? Prefer Vision OCR "ADD FRIEND", falling back to pixel icon detector.
+        add_friend_box = _find_ocr_box(boxes, "add friend", y_max=0.38, image_height=height)
+        friends_hdr = _find_ocr_box(boxes, "friends", exact=True, y_max=0.22, image_height=height)
+        add_friend_pt = (
+            _box_point(add_friend_box)
+            if (add_friend_box is not None and friends_hdr is not None)
+            else find_add_friend_button(image)
+        )
+        if add_friend_pt is not None:
+            print(f"[{controller.label}] opening Add Friend from Friends list", flush=True)
+            controller.tap(add_friend_pt, image)
+            time.sleep(1.8)
+            image = controller.screenshot()
+            image, field = _open_trainer_code_from_add_friend(controller, image)
+            if field is not None:
+                return image, field
+            continue
 
-        controller.tap(trainer_tab, image)
-        time.sleep(1.0)
-        image = controller.screenshot()
-        image, field = _locate_field(controller, image, on_entry_page=True)
-        if field is not None:
-            return image, field
+        # 4. On Trainer Profile (ME / FRIENDS / PARTY tabs)? Tap FRIENDS via Vision OCR.
+        me_hdr = _find_ocr_box(boxes, "me", exact=True, y_max=0.22, image_height=height)
+        party_hdr = _find_ocr_box(boxes, "party", exact=True, y_max=0.22, image_height=height)
+        if friends_hdr is not None and (me_hdr is not None or party_hdr is not None):
+            print(
+                f"[{controller.label}] tapping FRIENDS tab (x={int(round(friends_hdr.center_x))}, y={int(round(friends_hdr.center_y))})",
+                flush=True,
+            )
+            controller.tap(_box_point(friends_hdr), image)
+            time.sleep(1.5)
+            image = controller.screenshot()
+            continue
 
-    # Step 3: Check if on ME tab in profile -> tap FRIENDS tab pill header (x = 0.50*w, y = 0.055*h)
-    print(f"[{controller.label}] tapping Friends tab header (x={friends_tab_btn.x}, y={friends_tab_btn.y})", flush=True)
-    controller.tap(friends_tab_btn, image)
-    time.sleep(1.5)
-    image = controller.screenshot()
+        # 5. On Main Overworld Map? Tap bottom-left Trainer Avatar.
+        if gbl_home_recovery.on_map(image) and avatar_attempts < len(starter_mod.TRAINER_AVATAR):
+            rx, ry = starter_mod.TRAINER_AVATAR[avatar_attempts]
+            avatar_attempts += 1
+            avatar_btn = ImagePoint(x=round(width * rx), y=round(height * ry))
+            print(
+                f"[{controller.label}] tapping Trainer profile on map (x={avatar_btn.x}, y={avatar_btn.y})",
+                flush=True,
+            )
+            controller.tap(avatar_btn, image)
+            time.sleep(2.0)
+            image = controller.screenshot()
+            continue
 
-    add_friend = find_add_friend_button(image)
-    if add_friend is not None:
-        print(f"[{controller.label}] opening Add Friend from Friends list", flush=True)
-        controller.tap(add_friend, image)
-        time.sleep(1.8)
-        image = controller.screenshot()
-        image, field = _locate_field(controller, image, on_entry_page=True)
-        if field is not None:
-            return image, field
-        controller.tap(trainer_tab, image)
-        time.sleep(1.0)
-        image = controller.screenshot()
-        image, field = _locate_field(controller, image, on_entry_page=True)
-        if field is not None:
-            return image, field
+        # 6. On another menu/overlay/help card with a bottom-center Close (X) disc? Close back toward the Map.
+        close_pt = _find_close_disc(image)
+        if close_pt is not None and close_attempts < 3:
+            close_attempts += 1
+            print(
+                f"[{controller.label}] closing current screen toward map (x={close_pt.x}, y={close_pt.y})",
+                flush=True,
+            )
+            controller.tap(close_pt, image)
+            time.sleep(1.3)
+            image = controller.screenshot()
+            continue
 
-    # Step 4: If on Add Friend screen but QR CODE tab is open -> tap TRAINER CODE tab header
-    controller.tap(trainer_tab, image)
-    time.sleep(1.0)
-    image = controller.screenshot()
-    image, field = _locate_field(controller, image)
-    if field is not None:
-        return image, field
-
-    add_friend = find_add_friend_button(image)
-    if add_friend is not None:
-        print(f"[{controller.label}] opening Add Friend from Friends list", flush=True)
-        controller.tap(add_friend, image)
-        time.sleep(1.8)
-        image = controller.screenshot()
-        image, field = _locate_field(controller, image, on_entry_page=True)
-        if field is not None:
-            return image, field
-        controller.tap(trainer_tab, image)
-        time.sleep(1.0)
-        image = controller.screenshot()
-        image, field = _locate_field(controller, image, on_entry_page=True)
-        if field is not None:
-            return image, field
-
-    # Step 5: Check if on Main Overworld Map -> tap Profile avatar (x = 0.125*w, y = 0.90*h)
-    avatar_btn = ImagePoint(x=round(width * 0.125), y=round(height * 0.90))
-    print(f"[{controller.label}] tapping Profile avatar from overworld map (x={avatar_btn.x}, y={avatar_btn.y})", flush=True)
-    controller.tap(avatar_btn, image)
-    time.sleep(2.0)
-    image = controller.screenshot()
-
-    controller.tap(friends_tab_btn, image)
-    time.sleep(1.5)
-    image = controller.screenshot()
-
-    add_friend = find_add_friend_button(image)
-    if add_friend is not None:
-        print(f"[{controller.label}] opening Add Friend from Friends list", flush=True)
-        controller.tap(add_friend, image)
-        time.sleep(1.8)
-        image = controller.screenshot()
-        image, field = _locate_field(controller, image, on_entry_page=True)
-        if field is not None:
-            return image, field
-        controller.tap(trainer_tab, image)
-        time.sleep(1.0)
-        image = controller.screenshot()
-        image, field = _locate_field(controller, image, on_entry_page=True)
-        if field is not None:
-            return image, field
+        break
 
     path = _save_diagnostic(controller, image, "entry-not-found")
     raise FriendScreenError(
@@ -1253,12 +1337,125 @@ def _ensure_request_active(
         )
 
 
-def send_friend_request(
+def _dialog_ocr_summary(
+    boxes: Sequence[gbl_vision.OCRBox], image_height: int
+) -> tuple[str, str]:
+    """Return (raw_summary, normalized_text) for OCR lines in the dialog band."""
+    relevant = [
+        b.text.strip()
+        for b in boxes
+        if b.text.strip()
+        and (image_height <= 0 or 0.12 <= (b.center_y / image_height) <= 0.86)
+    ]
+    raw = " ".join(relevant)
+    return raw, gbl_vision.normalize(raw)
+
+
+def classify_result_dialog(
+    image: Image.Image,
+    button: ImagePoint,
+    boxes: Sequence[gbl_vision.OCRBox],
+) -> tuple[str, str]:
+    """Classify a Pokémon GO friend-request modal as confirm_still_open, account_limit,
+    already_invited, code_rejected, or sent using Vision OCR with pixel fallback."""
+    raw, norm = _dialog_ocr_summary(boxes, image.height)
+    secondary = has_secondary_dialog_action(image, button)
+
+    if not norm:
+        if secondary:
+            return "code_rejected", "two-action dialog"
+        return "sent", ""
+
+    has_failure = any(
+        phrase in norm
+        for phrase in (
+            "failed to send",
+            "unable to send",
+            "could not send",
+            "invalid trainer code",
+            "trainer not found",
+            "could not find",
+            "cannot receive",
+            "expired",
+        )
+    )
+    has_sent = any(
+        phrase in norm
+        for phrase in (
+            "friend request sent",
+            "request sent",
+            "request has been sent",
+        )
+    )
+    has_already = any(
+        phrase in norm
+        for phrase in (
+            "already sent an invite",
+            "already sent a friend request",
+            "already pending",
+            "already friends",
+            "already a friend",
+            "already on your friend list",
+        )
+    )
+
+    # 1. Still showing the SEND / CANCEL confirmation prompt?
+    if (
+        not has_failure
+        and not has_already
+        and not has_sent
+        and (secondary or "cancel" in norm)
+    ):
+        return "confirm_still_open", raw
+
+    # 2. Account-level cap on YOUR OWN account?
+    refers_to_other = any(
+        phrase in norm
+        for phrase in ("this trainer", "trainer s", "trainers friend", "their friend")
+    )
+    if any(
+        phrase in norm
+        for phrase in (
+            "your friend list is full",
+            "you have too many pending",
+            "you cannot send any more",
+            "cannot send more friend requests",
+            "maximum number of friends",
+            "daily limit",
+        )
+    ) or ("too many pending friend requests" in norm and not refers_to_other):
+        return "account_limit", raw
+
+    # 3. Already invited / already friends with this trainer?
+    if has_already:
+        return "already_invited", raw
+
+    # 4. Per-code rejection (invalid, target friend list full, generic failed to send)?
+    if has_failure or "friend list is full" in norm or "too many pending" in norm:
+        return "code_rejected", raw
+
+    # 5. Confirmed submission?
+    if has_sent:
+        return "sent", raw
+
+    if secondary:
+        return "code_rejected", raw
+    return "sent", raw
+
+
+def _dismiss_dialog_button(
+    controller: FriendController, button: ImagePoint, image: Image.Image
+) -> None:
+    controller.tap(button, image)
+    time.sleep(0.8)
+
+
+def send_friend_request_detailed(
     controller: FriendController,
     code: str,
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
     stop_event: Optional[threading.Event] = None,
-) -> bool:
+) -> RequestResult:
     deadline = time.monotonic() + request_timeout
     print(f"[{controller.label}] locating trainer-code field", flush=True)
     _ensure_request_active(controller, code, deadline, stop_event)
@@ -1287,55 +1484,154 @@ def send_friend_request(
     _ensure_request_active(controller, code, deadline, stop_event)
     confirm = None
     confirmation = None
-    for attempt in range(3):
+    for _attempt in range(4):
         confirmation = controller.screenshot()
         if has_error_toast(confirmation):
-            print(
-                f"[{controller.label}] {code}: invalid, expired, or unavailable trainer code",
-                flush=True,
-            )
-            return False
+            raw, norm = _dialog_ocr_summary(_ocr_boxes(confirmation), confirmation.height)
+            detail = raw or "invalid, expired, or unavailable trainer code"
+            print(f"[{controller.label}] {code}: {detail}", flush=True)
+            if any(k in norm for k in ("already sent", "already friends", "already a friend", "already pending")):
+                return RequestResult(RequestOutcome.ALREADY_INVITED, detail)
+            return RequestResult(RequestOutcome.CODE_REJECTED, detail)
         confirm = find_confirmation_button(confirmation)
         if confirm is not None:
+            # Guard against mistaking an immediate single-action error dialog ("Failed to send ... [OK]")
+            # for the SEND/CANCEL confirmation prompt.
+            boxes = _ocr_boxes(confirmation)
+            kind, detail = classify_result_dialog(confirmation, confirm, boxes)
+            if kind in ("account_limit", "already_invited", "code_rejected"):
+                _dismiss_dialog_button(controller, confirm, confirmation)
+                print(
+                    f"[{controller.label}] {code}: {kind} — {detail or 'request rejected'}",
+                    flush=True,
+                )
+                return RequestResult(RequestOutcome(kind), detail)
+            if kind == "sent" and boxes and "friend request sent" in gbl_vision.normalize(detail):
+                _dismiss_dialog_button(controller, confirm, confirmation)
+                print(f"[{controller.label}] friend request for {code} submitted", flush=True)
+                return RequestResult(RequestOutcome.SENT, detail)
             break
         time.sleep(0.8)
 
     if confirm is None:
         share = dialog_height_share(confirmation)
         if 0.12 <= share < 0.40:
+            boxes = _ocr_boxes(confirmation)
+            raw, norm = _dialog_ocr_summary(boxes, confirmation.height)
             _dismiss_small_dialog(controller, confirmation)
-            print(f"[{controller.label}] {code}: rejected, duplicate, or already a friend")
-            return False
+            detail = raw or "rejected, duplicate, or already a friend"
+            print(f"[{controller.label}] {code}: {detail}", flush=True)
+            if any(k in norm for k in ("your friend list is full", "you have too many pending", "daily limit")):
+                return RequestResult(RequestOutcome.ACCOUNT_LIMIT, detail)
+            if any(k in norm for k in ("already sent", "already friends", "already a friend", "already pending")):
+                return RequestResult(RequestOutcome.ALREADY_INVITED, detail)
+            return RequestResult(RequestOutcome.CODE_REJECTED, detail)
         path = _save_diagnostic(controller, confirmation, "confirmation-not-found")
         raise FriendScreenError(
             f"{controller.label}: trainer confirmation did not appear; screenshot: {path}"
         )
-    if confirm is None:
-        raise FriendScreenError(f"{controller.label}: confirmation Send button not found")
+
     print(f"[{controller.label}] confirming friend request", flush=True)
     controller.tap(confirm, confirmation)
+    time.sleep(0.8)
 
-    result_deadline = min(deadline, time.monotonic() + 7)
+    result_deadline = min(deadline, time.monotonic() + RESULT_WAIT_SECONDS)
+    confirm_seen_since: Optional[float] = None
+    reconfirmed = False
+    empty_entry_polls = 0
+    last_outcome: Optional[Image.Image] = None
+
     while time.monotonic() < result_deadline:
-        time.sleep(0.45)
         _ensure_request_active(controller, code, deadline, stop_event)
         outcome = controller.screenshot()
+        last_outcome = outcome
+
+        if has_error_toast(outcome):
+            raw, norm = _dialog_ocr_summary(_ocr_boxes(outcome), outcome.height)
+            detail = raw or "invalid, expired, or unavailable trainer code"
+            print(f"[{controller.label}] {code}: {detail}", flush=True)
+            if any(k in norm for k in ("already sent", "already friends", "already a friend", "already pending")):
+                return RequestResult(RequestOutcome.ALREADY_INVITED, detail)
+            return RequestResult(RequestOutcome.CODE_REJECTED, detail)
+
         button = find_gradient_button(outcome)
         if button is not None:
-            controller.tap(button, outcome)
-            time.sleep(1)
-            if has_secondary_dialog_action(outcome, button):
+            boxes = _ocr_boxes(outcome)
+            kind, detail = classify_result_dialog(outcome, button, boxes)
+            if kind == "confirm_still_open":
+                now = time.monotonic()
+                if confirm_seen_since is None:
+                    confirm_seen_since = now
+                elif not reconfirmed and (now - confirm_seen_since) >= CONFIRM_STALE_RETRY_SECONDS:
+                    print(
+                        f"[{controller.label}] confirmation dialog still open; re-tapping SEND",
+                        flush=True,
+                    )
+                    controller.tap(button, outcome)
+                    reconfirmed = True
+                    confirm_seen_since = now
+                time.sleep(0.55)
+                continue
+
+            _dismiss_dialog_button(controller, button, outcome)
+            if kind == "account_limit":
                 print(
-                    f"[{controller.label}] {code}: request rejected, duplicate, or already pending",
+                    f"[{controller.label}] account limit reached: {detail}",
                     flush=True,
                 )
-                return False
+                return RequestResult(RequestOutcome.ACCOUNT_LIMIT, detail)
+            if kind == "already_invited":
+                print(
+                    f"[{controller.label}] {code}: already invited/friends — {detail}",
+                    flush=True,
+                )
+                return RequestResult(RequestOutcome.ALREADY_INVITED, detail)
+            if kind == "code_rejected":
+                print(
+                    f"[{controller.label}] {code}: failed/rejected — {detail or 'request rejected'}",
+                    flush=True,
+                )
+                return RequestResult(RequestOutcome.CODE_REJECTED, detail)
             print(f"[{controller.label}] friend request for {code} submitted", flush=True)
-            return True
+            return RequestResult(RequestOutcome.SENT, detail)
+
+        confirm_seen_since = None
         share = dialog_height_share(outcome)
         if share < 0.08:
-            continue
-    raise FriendScreenError(f"{controller.label}: timed out waiting for friend-request result")
+            if find_trainer_field(outcome) is not None:
+                empty_entry_polls += 1
+                if empty_entry_polls >= 4:
+                    return RequestResult(
+                        RequestOutcome.TRANSIENT_TIMEOUT,
+                        "returned to trainer-code field without result dialog",
+                    )
+            else:
+                empty_entry_polls = 0
+        time.sleep(0.45)
+
+    if last_outcome is not None:
+        _save_diagnostic(controller, last_outcome, "result-timeout")
+    return RequestResult(
+        RequestOutcome.TRANSIENT_TIMEOUT,
+        "timed out waiting for friend-request result",
+    )
+
+
+def send_friend_request(
+    controller: FriendController,
+    code: str,
+    request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    stop_event: Optional[threading.Event] = None,
+) -> bool:
+    result = send_friend_request_detailed(
+        controller,
+        code,
+        request_timeout=request_timeout,
+        stop_event=stop_event,
+    )
+    if result.outcome == RequestOutcome.TRANSIENT_TIMEOUT:
+        raise FriendScreenError(f"{controller.label}: {result.detail}")
+    return result.outcome == RequestOutcome.SENT
 
 
 def make_controller(
@@ -1355,6 +1651,7 @@ def run_device(
     check: bool,
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
     stop_event: Optional[threading.Event] = None,
+    allow_skip_ahead: bool = False,
 ) -> int:
     print(f"[{spec.name}] connecting to {spec.platform} device", flush=True)
     controller = make_controller(spec, adb_binary)
@@ -1374,31 +1671,89 @@ def run_device(
         already_sent = history.sent(controller.identifier)
         sent = 0
         attempts = 0
-        maximum_attempts = max(count * 4, count + 5)
-        for code in codes:
+        maximum_attempts = max(count * 6, count + 20)
+        consecutive_already = 0
+        skip_stride = ALREADY_INVITED_INITIAL_STRIDE
+        consecutive_timeouts = 0
+        index = 0
+        total_codes = len(codes)
+
+        while index < total_codes:
             if stop_event is not None and stop_event.is_set():
                 raise FriendAutomationCancelled(
                     f"{controller.label}: cancellation requested"
                 )
             if sent >= count or attempts >= maximum_attempts:
                 break
+            code = codes[index]
+            index += 1
             if code in already_sent:
                 continue
             attempts += 1
             print(f"[{controller.label}] entering {code}", flush=True)
-            if send_friend_request(
+            result = send_friend_request_detailed(
                 controller,
                 code,
                 request_timeout=request_timeout,
                 stop_event=stop_event,
-            ):
-                history.record(controller.identifier, code)
+            )
+
+            if result.outcome == RequestOutcome.SENT:
+                history.record(controller.identifier, code, status="sent")
                 already_sent.add(code)
                 sent += 1
+                consecutive_already = 0
+                skip_stride = ALREADY_INVITED_INITIAL_STRIDE
+                consecutive_timeouts = 0
                 print(
                     f"[{controller.label}] friend request sent ({sent}/{count})",
                     flush=True,
                 )
+            elif result.outcome == RequestOutcome.ALREADY_INVITED:
+                history.record(controller.identifier, code, status="already_invited")
+                already_sent.add(code)
+                consecutive_already += 1
+                consecutive_timeouts = 0
+                if (
+                    allow_skip_ahead
+                    and consecutive_already >= ALREADY_INVITED_SKIP_THRESHOLD
+                ):
+                    skipped = 0
+                    while index < total_codes and skipped < skip_stride:
+                        if codes[index] not in already_sent:
+                            skipped += 1
+                        index += 1
+                    print(
+                        f"[{controller.label}] hit {consecutive_already} consecutive "
+                        f"already-invited trainers; jumping ahead {skipped} public code(s) "
+                        f"to pass previous batch",
+                        flush=True,
+                    )
+                    consecutive_already = 0
+                    skip_stride = min(ALREADY_INVITED_MAX_STRIDE, skip_stride * 2)
+            elif result.outcome == RequestOutcome.CODE_REJECTED:
+                history.record(controller.identifier, code, status="rejected")
+                already_sent.add(code)
+                consecutive_already = 0
+                consecutive_timeouts = 0
+            elif result.outcome == RequestOutcome.ACCOUNT_LIMIT:
+                print(
+                    f"[{controller.label}] stopping cleanly after {sent}/{count} sent "
+                    f"({result.detail or 'account friend request limit reached'})",
+                    flush=True,
+                )
+                break
+            elif result.outcome == RequestOutcome.TRANSIENT_TIMEOUT:
+                consecutive_timeouts += 1
+                print(
+                    f"[{controller.label}] {code}: {result.detail} "
+                    f"({consecutive_timeouts}/{MAX_CONSECUTIVE_TIMEOUTS})",
+                    flush=True,
+                )
+                if consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS:
+                    raise FriendScreenError(
+                        f"{controller.label}: {result.detail} ({consecutive_timeouts} times in a row)"
+                    )
             time.sleep(0.8)
         if sent < count:
             print(
@@ -1458,8 +1813,10 @@ def _friend_file_arguments(arguments: Sequence[str], *, portable: bool) -> list[
             continue
         value_index = index if separator else index + 1
         if value_index >= len(result):
-            break
+            raise FriendAutomationError(f"{option} requires a file path")
         value = inline if separator else result[value_index]
+        if not value.strip() or (not separator and value.startswith("-")):
+            raise FriendAutomationError(f"{option} requires a file path")
         prefix, root = roots[option]
         if portable:
             path = Path(config_paths.expand_user_path(value))
@@ -1495,6 +1852,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raise FriendAutomationError("--count must be greater than zero")
     if args.request_timeout <= 0:
         raise FriendAutomationError("--request-timeout must be greater than zero")
+    # An explicit file is a restriction on whom to invite, even when a worker's
+    # own copy is empty. Validate before looking for phones or using the network.
+    using_public_source = args.codes_file is None and not args.code
+    codes = [normalize_code(value) for value in args.code]
+    if args.codes_file is not None:
+        try:
+            file_codes = extract_trainer_codes(args.codes_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError) as exc:
+            raise FriendAutomationError(f"Could not read --codes-file: {exc}") from exc
+        if not file_codes:
+            raise FriendAutomationError("--codes-file contains no valid 12-digit trainer codes")
+        codes.extend(file_codes)
+    excluded = {normalize_code(value) for value in args.exclude_code}
     fleet = pokemon_fleet.load_fleet(args.config)
     try:
         specs = pokemon_fleet.select_devices(
@@ -1509,26 +1879,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("No matching connected devices for friends; exiting (--allow-empty set)")
         return 0
 
-    supplied: list[str] = [normalize_code(value) for value in args.code]
-    if args.codes_file:
-        supplied.extend(extract_trainer_codes(args.codes_file.read_text()))
-    codes = supplied or fetch_public_codes(
-        args.source_url,
-        minimum_count=max(args.count * 4, args.count + 5),
-    )
-    source_label = "provided input" if supplied else args.source_url
-    excluded = {normalize_code(value) for value in args.exclude_code}
-    codes = [code for code in codes if code not in excluded]
-    if not codes:
-        raise FriendAutomationError("No trainer codes remain after filtering")
+    history = History(args.history)
+    # A screenshot-only check does not need the public feed.
+    check_only = args.check and not args.plan
+    if using_public_source and not check_only:
+        # Skip only codes already tried on every selected device.
+        per_device_known = [
+            history.sent(spec.identifier)
+            for spec in specs
+            if getattr(spec, "identifier", None)
+        ]
+        known_on_all = set.intersection(*per_device_known) if per_device_known else set()
+        codes = fetch_public_codes(
+            args.source_url,
+            minimum_count=max(args.count * 5, args.count + 20),
+            skip_codes=excluded | known_on_all,
+        )
+    if not check_only:
+        codes = [code for code in codes if code not in excluded]
+        if not codes:
+            raise FriendAutomationError("No trainer codes remain after filtering")
+        source_label = args.source_url if using_public_source else "provided input"
+        print(f"Loaded {len(codes)} trainer code(s) from {source_label}")
 
-    print(f"Loaded {len(codes)} trainer code(s) from {source_label}")
     print("Selected: " + ", ".join(spec.name for spec in specs))
     if args.plan:
         print(f"Would send up to {args.count} request(s) on each selected device")
         return 0
 
-    history = History(args.history)
     stop_event = threading.Event()
     with pokemon_fleet.acquire_device_locks(specs):
         total = 0
@@ -1547,6 +1925,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.check,
                 args.request_timeout,
                 stop_event,
+                using_public_source,
             ): spec
             for spec in specs
         }

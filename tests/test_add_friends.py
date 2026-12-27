@@ -7,6 +7,7 @@ from unittest import mock
 
 from contextlib import nullcontext
 import io
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -81,6 +82,108 @@ class CodeTests(unittest.TestCase):
         self.assertEqual(args.source_url, "https://pokemongofriendcodes.com/")
 
 
+class FriendSourceTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+
+        def use(patcher):
+            self.addCleanup(patcher.stop)
+            return patcher.start()
+
+        use(mock.patch.dict(os.environ, {"POGO_CONFIG_DIR": str(self.root), "POKEMON_FLEET_CHILD": "0"}))
+        use(mock.patch.object(add_friends.fleet_entrypoint, "apply_local_environment"))
+        use(mock.patch.object(add_friends.pokemon_fleet, "load_fleet"))
+        self.select = use(mock.patch.object(
+            add_friends.pokemon_fleet, "select_devices",
+            return_value=[SimpleNamespace(name="sample", identifier="fixture")],
+        ))
+        use(mock.patch.object(add_friends.pokemon_fleet, "acquire_device_locks", return_value=nullcontext()))
+        self.history = use(mock.patch.object(add_friends, "History")).return_value
+        self.history.sent.return_value = set()
+        self.fetch = use(mock.patch.object(add_friends, "fetch_public_codes", return_value=["123456789012"]))
+        self.worker = use(mock.patch.object(add_friends, "run_device", return_value=0))
+
+    def test_explicit_file_without_codes_stops_before_device_selection_and_public_fetch(self):
+        path = self.root / "friends.txt"
+        for contents, extras in [("", []), ("bad code 1234", ["--plan"]), ("  ", ["--code", "123456789012"])]:
+            with self.subTest(contents=contents, extras=extras):
+                path.write_text(contents)
+                with self.assertRaisesRegex(add_friends.FriendAutomationError, "--codes-file"):
+                    add_friends.main(["--local", "--codes-file", path.name, *extras])
+        self.select.assert_not_called()
+        self.fetch.assert_not_called()
+        self.worker.assert_not_called()
+
+    def test_empty_worker_file_cannot_switch_to_public_codes_after_portable_rebase(self):
+        controller = self.root / "friends.txt"
+        controller.write_text("1234 5678 9012")
+        worker_config = self.root / "other"
+        worker_config.mkdir()
+        (worker_config / controller.name).write_text("No valid codes")
+
+        def delegate(script, arguments):
+            self.assertEqual(script, "add_friends.py")
+            self.assertIn("--codes-file=@config/friends.txt", arguments)
+            with mock.patch.dict(os.environ, {"POGO_CONFIG_DIR": str(worker_config)}):
+                return add_friends.main(["--local", *arguments])
+
+        with mock.patch.object(add_friends.fleet_entrypoint, "run_all_machines", side_effect=delegate):
+            with self.assertRaisesRegex(add_friends.FriendAutomationError, "--codes-file"):
+                add_friends.main([f"--codes-file={controller}", "--devices", "sample"])
+        self.select.assert_not_called()
+        self.fetch.assert_not_called()
+        self.worker.assert_not_called()
+
+    def test_missing_or_unreadable_worker_file_never_fetches_public_codes(self):
+        (self.root / "binary.txt").write_bytes(b"\xff\xfe")
+        for path in ["missing.txt", "binary.txt", "."]:
+            with self.subTest(path=path), self.assertRaisesRegex(add_friends.FriendAutomationError, "--codes-file"):
+                add_friends.main(["--local", "--codes-file", f"@config/{path}"])
+        self.select.assert_not_called()
+        self.fetch.assert_not_called()
+        self.worker.assert_not_called()
+
+    def test_excluding_every_manual_code_does_not_fetch_replacements(self):
+        (self.root / "friends.txt").write_text("1234 5678 9012")
+        with self.assertRaisesRegex(add_friends.FriendAutomationError, "after filtering"):
+            add_friends.main(["--local", "--codes-file=friends.txt", "--exclude-code", "123456789012"])
+        self.fetch.assert_not_called()
+        self.worker.assert_not_called()
+
+    def test_missing_code_file_argument_cannot_swallow_a_plan_flag_or_delegate(self):
+        with mock.patch.object(add_friends.fleet_entrypoint, "run_all_machines") as delegate:
+            for args in [["--codes-file"], ["--codes-file="], ["--codes-file", " "], ["--codes-file", "--plan"]]:
+                with self.subTest(args=args), self.assertRaisesRegex(add_friends.FriendAutomationError, "--codes-file"):
+                    add_friends.main(args)
+        delegate.assert_not_called()
+        self.worker.assert_not_called()
+
+    def test_valid_manual_file_stays_manual(self):
+        (self.root / "friends.txt").write_text("1234 5678 9012")
+        self.assertEqual(add_friends.main(["--local", "--codes-file", "friends.txt"]), 0)
+        self.fetch.assert_not_called()
+        self.worker.assert_called_once()
+        self.assertEqual(self.worker.call_args.args[1], ["123456789012"])
+        self.assertFalse(self.worker.call_args.args[-1])
+
+    def test_check_only_does_not_download_public_codes(self):
+        self.assertEqual(add_friends.main(["--local", "--check"]), 0)
+        self.history.sent.assert_not_called()
+        self.fetch.assert_not_called()
+        self.worker.assert_called_once()
+        self.assertTrue(self.worker.call_args.args[5])
+
+    def test_automatic_source_still_fetches_codes_for_a_plan(self):
+        self.select.return_value.append(SimpleNamespace(name="other", identifier="fixture-b"))
+        self.history.sent.side_effect = [{"111122223333", "444455556666"}, {"111122223333", "777788889999"}]
+        self.assertEqual(add_friends.main(["--local", "--plan", "--exclude-code", "000011112222"]), 0)
+        self.fetch.assert_called_once()
+        self.assertEqual(self.fetch.call_args.kwargs["skip_codes"], {"111122223333", "000011112222"})
+        self.worker.assert_not_called()
+
+
 class ScreenDetectionTests(unittest.TestCase):
     def test_recognizes_send_cancel_confirmation_on_tall_android(self) -> None:
         image = Image.new("RGB", (1224, 2992), (45, 165, 145))
@@ -143,6 +246,65 @@ class ScreenDetectionTests(unittest.TestCase):
         self.assertIsNotNone(point)
         self.assertAlmostEqual(point.x, 680, delta=8)
         self.assertAlmostEqual(point.y, 160, delta=10)
+
+    def test_entry_preparation_navigates_from_modal_and_map_via_ocr(self) -> None:
+        modal = Image.new("RGB", (1000, 2000), (240, 248, 244))
+        overworld = Image.new("RGB", (1000, 2000), (70, 120, 75))
+        profile = Image.new("RGB", (1000, 2000), (246, 252, 248))
+        friends = Image.new("RGB", (1000, 2000), (246, 252, 248))
+        entry = Image.new("RGB", (1000, 2000), (248, 255, 245))
+        draw = ImageDraw.Draw(entry)
+        draw.rounded_rectangle(
+            (150, 720, 850, 840), radius=48, outline=(35, 209, 205), width=6
+        )
+
+        frames = [modal, overworld, profile, friends, entry]
+        taps: list[add_friends.ImagePoint] = []
+        controller = SimpleNamespace(
+            label="android-one",
+            screenshot=mock.Mock(side_effect=frames),
+            tap=mock.Mock(side_effect=lambda pt, _img: taps.append(pt)),
+            swipe_up=mock.Mock(),
+            cancel_input=mock.Mock(),
+        )
+
+        def fake_ocr(img: Image.Image):
+            from sources.gbl_vision import OCRBox
+            if img is profile:
+                return [
+                    OCRBox(text="ME", confidence=0.99, x=140, y=120, width=120, height=40),
+                    OCRBox(text="FRIENDS", confidence=0.99, x=410, y=120, width=180, height=40),
+                ]
+            if img is friends:
+                return [
+                    OCRBox(text="FRIENDS", confidence=0.99, x=410, y=120, width=180, height=40),
+                    OCRBox(text="ADD FRIEND", confidence=0.99, x=140, y=295, width=200, height=50),
+                ]
+            return []
+
+        with (
+            mock.patch.object(add_friends.time, "sleep"),
+            mock.patch.object(add_friends, "_ocr_boxes", side_effect=fake_ocr),
+            mock.patch.object(add_friends.gbl_home_recovery, "on_map", side_effect=lambda img: img is overworld),
+            mock.patch.object(
+                add_friends,
+                "_find_close_disc",
+                side_effect=lambda img: add_friends.ImagePoint(500, 1840) if img is modal else None,
+            ),
+        ):
+            image, field = add_friends.prepare_entry_screen(controller)
+
+        self.assertIs(image, entry)
+        self.assertIsNotNone(field)
+        self.assertEqual(
+            taps,
+            [
+                add_friends.ImagePoint(500, 1840),  # close modal X
+                add_friends.ImagePoint(110, 1850),  # tap Trainer avatar on map
+                add_friends.ImagePoint(500, 140),   # tap FRIENDS tab via OCR
+                add_friends.ImagePoint(240, 320),   # tap ADD FRIEND via OCR
+            ],
+        )
 
     def test_entry_preparation_opens_add_friend_from_friends_list(self) -> None:
         friends = Image.new("RGB", (750, 1334), "white")
@@ -572,6 +734,174 @@ class ConcurrentDeviceTests(unittest.TestCase):
             )
 
         self.assertEqual(result, 0)
+
+
+class ResultClassificationAndRecoveryTests(unittest.TestCase):
+    def _single_button_dialog(self) -> tuple[Image.Image, add_friends.ImagePoint]:
+        image = Image.new("RGB", (1080, 2412), (45, 165, 145))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((55, 800, 1025, 1600), fill="white")
+        draw.rounded_rectangle((235, 1345, 845, 1500), radius=65, fill=(48, 207, 178))
+        button = add_friends.find_gradient_button(image)
+        self.assertIsNotNone(button)
+        assert button is not None
+        return image, button
+
+    def test_classifies_already_sent_invite_dialog(self) -> None:
+        from sources.gbl_vision import OCRBox
+
+        image, button = self._single_button_dialog()
+        boxes = [
+            OCRBox("Failed to send a Friend Request", 1.0, 200, 930, 680, 50),
+            OCRBox("to trainer123.", 1.0, 300, 1010, 480, 50),
+            OCRBox("You have already sent an invite to", 1.0, 200, 1150, 680, 50),
+            OCRBox("this Trainer.", 1.0, 380, 1220, 320, 50),
+            OCRBox("OK", 1.0, 500, 1405, 80, 45),
+        ]
+        kind, detail = add_friends.classify_result_dialog(image, button, boxes)
+        self.assertEqual(kind, "already_invited")
+        self.assertIn("already sent an invite", detail.lower())
+
+    def test_distinguishes_own_friend_list_full_from_target_full(self) -> None:
+        from sources.gbl_vision import OCRBox
+
+        image, button = self._single_button_dialog()
+        own_full = [
+            OCRBox("Failed to send a Friend Request", 1.0, 200, 930, 680, 50),
+            OCRBox("Your Friend List is full.", 1.0, 240, 1150, 600, 50),
+            OCRBox("OK", 1.0, 500, 1405, 80, 45),
+        ]
+        target_full = [
+            OCRBox("Failed to send a Friend Request", 1.0, 200, 930, 680, 50),
+            OCRBox("This Trainer's Friend List is full.", 1.0, 200, 1150, 680, 50),
+            OCRBox("OK", 1.0, 500, 1405, 80, 45),
+        ]
+        self.assertEqual(add_friends.classify_result_dialog(image, button, own_full)[0], "account_limit")
+        self.assertEqual(add_friends.classify_result_dialog(image, button, target_full)[0], "code_rejected")
+
+    def test_classifies_success_and_open_confirmation_dialogs(self) -> None:
+        from sources.gbl_vision import OCRBox
+
+        image, button = self._single_button_dialog()
+        sent_boxes = [
+            OCRBox("Friend Request sent to trainer123!", 1.0, 200, 1050, 680, 50),
+            OCRBox("OK", 1.0, 500, 1405, 80, 45),
+        ]
+        self.assertEqual(add_friends.classify_result_dialog(image, button, sent_boxes)[0], "sent")
+
+        confirm_boxes = [
+            OCRBox("Send a Friend Request to trainer123?", 1.0, 200, 1050, 680, 50),
+            OCRBox("SEND", 1.0, 480, 1405, 120, 45),
+            OCRBox("CANCEL", 1.0, 460, 1620, 160, 45),
+        ]
+        self.assertEqual(
+            add_friends.classify_result_dialog(image, button, confirm_boxes)[0],
+            "confirm_still_open",
+        )
+
+    def test_public_fetch_skips_known_codes_until_minimum_unseen(self) -> None:
+        def response(*codes: str) -> mock.MagicMock:
+            html = "".join(
+                f'<button data-friend-code="{code}">copy</button>' for code in codes
+            )
+            result = mock.MagicMock()
+            result.__enter__.return_value.read.return_value = html.encode()
+            return result
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "codes.json"
+            with mock.patch.object(
+                add_friends,
+                "urlopen",
+                side_effect=[
+                    response("1111 2222 3333", "4444 5555 6666"),
+                    response("7777 8888 9999", "0000 1111 2222"),
+                ],
+            ) as opened:
+                codes = add_friends.fetch_public_codes(
+                    "https://pokemongofriendcodes.com/",
+                    cache_path=cache,
+                    minimum_count=2,
+                    skip_codes={"111122223333", "444455556666"},
+                )
+
+        self.assertEqual(opened.call_count, 2)
+        self.assertEqual(
+            codes,
+            ["111122223333", "444455556666", "777788889999", "000011112222"],
+        )
+
+    def test_run_device_skips_ahead_past_already_invited_block_and_records_history(self) -> None:
+        spec = SimpleNamespace(name="android-one", platform="android", identifier="dev-1")
+        controller = mock.Mock()
+        controller.label = "android-one"
+        controller.identifier = "dev-1"
+        codes = [f"{i:012d}" for i in range(1, 50)]
+        tried: list[str] = []
+
+        def fake_send(_ctrl, code, **_kwargs):
+            tried.append(code)
+            # Codes 1..25 represent an older already-invited block; 26..49 are fresh.
+            if int(code) <= 25:
+                return add_friends.RequestResult(
+                    add_friends.RequestOutcome.ALREADY_INVITED,
+                    "You have already sent an invite to this Trainer.",
+                )
+            return add_friends.RequestResult(add_friends.RequestOutcome.SENT, "sent")
+
+        with tempfile.TemporaryDirectory() as directory:
+            history = add_friends.History(Path(directory) / "history.json")
+            with (
+                mock.patch.object(add_friends, "make_controller", return_value=controller),
+                mock.patch.object(add_friends, "send_friend_request_detailed", side_effect=fake_send),
+                mock.patch.object(add_friends.time, "sleep"),
+            ):
+                sent = add_friends.run_device(
+                    spec,
+                    codes,
+                    count=2,
+                    history=history,
+                    adb_binary="adb",
+                    check=False,
+                    allow_skip_ahead=True,
+                )
+
+        self.assertEqual(sent, 2)
+        # Skip 25 entries after three already-invited responses.
+        self.assertEqual(tried[:3], codes[:3])
+        self.assertEqual(tried[3:], codes[28:30])
+        self.assertIn(codes[0], history.sent("dev-1"))
+        self.assertIn(codes[28], history.sent("dev-1"))
+
+    def test_run_device_stops_cleanly_on_account_limit_and_survives_single_timeout(self) -> None:
+        spec = SimpleNamespace(name="android-one", platform="android", identifier="dev-2")
+        controller = mock.Mock()
+        controller.label = "android-one"
+        controller.identifier = "dev-2"
+        outcomes = iter([
+            add_friends.RequestResult(add_friends.RequestOutcome.TRANSIENT_TIMEOUT, "timeout"),
+            add_friends.RequestResult(add_friends.RequestOutcome.SENT, "sent"),
+            add_friends.RequestResult(add_friends.RequestOutcome.ACCOUNT_LIMIT, "Your Friend List is full."),
+        ])
+
+        with tempfile.TemporaryDirectory() as directory:
+            history = add_friends.History(Path(directory) / "history.json")
+            with (
+                mock.patch.object(add_friends, "make_controller", return_value=controller),
+                mock.patch.object(add_friends, "send_friend_request_detailed", side_effect=lambda *_a, **_k: next(outcomes)),
+                mock.patch.object(add_friends.time, "sleep"),
+            ):
+                sent = add_friends.run_device(
+                    spec,
+                    ["111122223333", "444455556666", "777788889999", "000011112222"],
+                    count=10,
+                    history=history,
+                    adb_binary="adb",
+                    check=False,
+                    allow_skip_ahead=True,
+                )
+
+        self.assertEqual(sent, 1)
 
 
 if __name__ == "__main__":

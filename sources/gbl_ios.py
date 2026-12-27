@@ -32,6 +32,7 @@ import argparse
 import asyncio
 from dataclasses import dataclass
 import io
+import math
 import os
 from pathlib import Path
 import time
@@ -40,6 +41,7 @@ from typing import Any, ContextManager, Sequence
 import yaml
 from PIL import Image
 
+from . import goplus_schedule
 from . import config_paths, excellent_throw_ios, ios_wda_cleanup, starter_ios_session
 from . import gbl_android as android_gbl
 from . import gbl_home_recovery, gbl_meta, gbl_strategy, gbl_vision
@@ -81,10 +83,45 @@ MOVE_TAPS_PER_BATCH = 6
 PROBE_EVERY_READS = 3
 
 # How long to keep swiping the charged-move bubble field.  gbl_android sizes
-# its sweeps for a spawn window of about 6.5-7.0s; this stops short of that so
-# a slow phone cannot still be rastering when the field gives way to the next
-# shield prompt, whose buttons sit inside the same band.
-MINIGAME_SECONDS = 4.5
+# its sweeps for a spawn window of about 6.5-7.0s and earns GREAT on 95% of the
+# razr's charged moves; 4.5s here left the SE NICE on 91% and the 17 Pro Max on
+# every one (2 Dec).  It still stops short of the window so a slow phone cannot
+# be rastering into the next shield prompt, whose buttons sit in the same band:
+# `charged_minigame` never starts a gesture its slowest one so far would carry
+# past this.
+MINIGAME_SECONDS = 6.0
+# Each charged-minigame row used to be a single full-width move of 55ms, so the
+# game sampled the finger at little more than the row's two ends and popped
+# almost nothing between them -- the same "endpoints only" fault gbl_android
+# notes earned NICE.  Both iPhones scored NICE on ~90% of charged moves (2 Dec;
+# the user watched the Pro Max land about one stroke a second).  Rows are now
+# walked through explicit waypoints this far apart, each held this long.
+# Measured live the same day, WebDriverAgent charges ~50ms a move however short
+# the move asked for (211 points took 6.7s; 30 took 1.6s), while XCTest fills in
+# the touch samples along a move itself.  So rows are a few long moves, not many
+# short ones: three per row at 60ms walks a row in ~0.18s, the razr's speed, and
+# covers about three times the field per second that 0.08w waypoints did.
+MINIGAME_WAYPOINT_FRACTION = 0.34
+MINIGAME_MOVE_MS = 60
+# The path is sent in slices this long, about a second each, so the deadline
+# check runs between them (one 211-point path ran 0.7s past the window and the
+# grade banner had gone before the read).
+MINIGAME_POINTS_PER_GESTURE = 15
+# Each WebDriverAgent gesture also carries a fixed cost: on 3 Dec the SE took
+# ~1.95s per 15-point slice, so three slices walked the field about 1.5 times in
+# the window and every grade read NICE.  After the first slice, later ones are
+# sized from what earlier slices cost (see `affordable_points`), so the fixed
+# cost is paid two or three times a charged move rather than once a second.
+MINIGAME_MAX_POINTS = 400
+# WebDriverAgent adds its own time to every move: asked for 60ms, the SE spent
+# ~112ms a waypoint (51 points in 5.7s, 3 Dec), so its rows took twice the
+# razr's ~0.18s and it walked half the field.  The asked-for move time is cut
+# by the overhead measured on this phone so a waypoint really takes this long.
+MINIGAME_TARGET_POINT_SECONDS = MINIGAME_MOVE_MS / 1000
+MINIGAME_MIN_MOVE_MS = 10
+MINIGAME_COST_SAMPLES = 24
+# The grade banner shows briefly after the field closes; one read missed it.
+RATING_READS = 3
 
 # How patient the start-up screen check is before it refuses to run.
 START_LOOKS = 5
@@ -354,12 +391,33 @@ def load_runtime_config(path: Path) -> RuntimeConfig:
     )
 
 
+def game_crashed(exc: BaseException) -> bool:
+    """XCUITest's refusal for an app under test that is no longer running."""
+    return "is not running, possibly crashed" in str(exc)
+
+
+# A cold start reaches the map in about half a minute on the SE.
+CRASH_RELAUNCH_SECONDS = 35.0
+
+
 class IOSGBLDevice:
     def __init__(self, driver: Any, config: RuntimeConfig) -> None:
         self.driver = driver
         self.config = config
-        self.viewport = driver.get_window_rect()
         self.label = str(config.ios_device.get("name", "iPhone"))
+        try:
+            self.viewport = driver.get_window_rect()
+        except WebDriverException as exc:
+            # The window size is asked of the app under test, so a crashed
+            # game refused it and every later step failed before
+            # relaunch_if_dead could run (the SE, mid-trade, 4 Dec 2026).
+            if not game_crashed(exc):
+                raise
+            bundle = config.ios_device.get("bundle_id", "com.nianticlabs.pokemongo")
+            log(self, "  Pokemon GO crashed; launching it again")
+            driver.execute_script("mobile: activateApp", {"bundleId": bundle})
+            time.sleep(CRASH_RELAUNCH_SECONDS)
+            self.viewport = driver.get_window_rect()
 
     def scale_point(self, point: list[int] | tuple[int, int], baseline: tuple[int, int] = (375, 667)) -> list[int]:
         return config_paths.scale_point_to_viewport(point, self.viewport, baseline)
@@ -631,6 +689,25 @@ class IOSGBLDevice:
 
     async def relaunch_if_dead(self, load_seconds: float = 35.0) -> bool:
         return await asyncio.to_thread(self._relaunch_if_dead, load_seconds)
+
+    def _restart_game(self, load_seconds: float) -> None:
+        bundle = self.config.ios_device.get("bundle_id", "com.nianticlabs.pokemongo")
+        log(self, "  Restarting Pokemon GO")
+        self.driver.execute_script("mobile: terminateApp", {"bundleId": bundle})
+        self.driver.execute_script("mobile: activateApp", {"bundleId": bundle})
+        time.sleep(load_seconds)
+
+    async def restart_game(self, load_seconds: float = 35.0) -> bool:
+        """Quit and cold-start the game: the way off a screen no tap moves.
+
+        Says whether it went; a refused command leaves the leg to stop as before.
+        """
+        try:
+            await asyncio.to_thread(self._restart_game, load_seconds)
+        except Exception as exc:  # noqa: BLE001 - a refused restart is not a crash
+            log(self, f"  Could not restart Pokemon GO ({exc})")
+            return False
+        return True
 
     def _screenshot(self) -> Image.Image:
         return Image.open(io.BytesIO(self.driver.get_screenshot_as_png())).convert("RGB")
@@ -942,6 +1019,12 @@ async def smart_screen_state(
             and gbl_vision.battle_header_visible(boxes, image.width, image.height)
         ):
             return "battle", None, None, boxes
+        safety = gbl_vision.safety_notice_point(boxes, image)
+        if safety is not None:
+            return "safety_notice", safety, "ok", boxes
+        rejoin = gbl_vision.party_play_rejoin_point(boxes)
+        if rejoin is not None:
+            return "party_play", rejoin, "rejoin party", boxes
         if gbl_vision.catch_summary_visible(boxes):
             summary = gbl_vision.dismiss_point(boxes, image.width, image.height) or android_gbl.find_pill(frame)
             if summary is not None:
@@ -1235,11 +1318,79 @@ async def fast_attack(device: IOSGBLDevice, point: list[int]) -> None:
     await device.tap_burst(point, MOVE_TAPS_PER_BATCH)
 
 
+def minigame_path(
+    segments: Sequence[tuple[int, int, int, int]], width: int,
+) -> list[list[int]]:
+    """Join sweep segments into one touch path walked through close waypoints."""
+    step = max(1.0, width * MINIGAME_WAYPOINT_FRACTION)
+    points: list[list[int]] = []
+
+    def walk_to(x: int, y: int) -> None:
+        x0, y0 = points[-1]
+        steps = max(1, math.ceil(math.hypot(x - x0, y - y0) / step))
+        for index in range(1, steps + 1):
+            points.append([
+                round(x0 + (x - x0) * index / steps),
+                round(y0 + (y - y0) * index / steps),
+            ])
+
+    for x1, y1, x2, y2 in segments:
+        # The finger stays down between rows, so the drop to the next row is
+        # walked as well: it crosses bubbles too.
+        if not points:
+            points.append([x1, y1])
+        elif points[-1] != [x1, y1]:
+            walk_to(x1, y1)
+        walk_to(x2, y2)
+    return points
+
+
+# What each phone's minigame slices have cost this run: (points, seconds, move ms).
+_SLICE_COSTS: dict[str, list[tuple[int, float, int]]] = {}
+
+
+def minigame_move_ms(samples: Sequence[tuple[int, float, int]]) -> int:
+    """The move time to ask for so a waypoint takes MINIGAME_TARGET_POINT_SECONDS.
+
+    The longest slice measured carries the least fixed cost per point, so its
+    per-point time less the move time it asked for is this phone's overhead.
+    """
+    if not samples:
+        return MINIGAME_MOVE_MS
+    points, seconds, asked = max(samples, key=lambda sample: sample[0])
+    overhead = seconds / points - asked / 1000
+    wanted = round((MINIGAME_TARGET_POINT_SECONDS - overhead) * 1000)
+    return max(MINIGAME_MIN_MOVE_MS, min(MINIGAME_MOVE_MS, wanted))
+
+
+def affordable_points(samples: Sequence[tuple[int, float, int]], remaining: float,
+                      move_ms: int | None = None) -> int:
+    """The longest slice that earlier slices prove will end inside `remaining`.
+
+    A gesture costs a fixed f plus p a point, so a slice of n points that took
+    t seconds bounds every slice of at least n points by t/n a point:
+    f + m*p <= m*t/n whenever m >= n.  Only bounds that hold are used, so the
+    answer never sweeps past the window into the shield prompt.
+    """
+    best = 0
+    for sample in samples:
+        points, seconds = sample[0], sample[1]
+        asked = sample[2] if len(sample) > 2 else MINIGAME_MOVE_MS
+        # A slice asked for longer moves than this one bounds it from above;
+        # one asked for shorter moves does not.
+        if points <= 0 or seconds <= 0 or (move_ms is not None and asked < move_ms):
+            continue
+        fits = int(remaining * points / seconds)
+        if fits >= points:
+            best = max(best, fits)
+    return min(best, MINIGAME_MAX_POINTS)
+
+
 async def charged_minigame(
     device: IOSGBLDevice,
     seconds: float = MINIGAME_SECONDS,
 ) -> None:
-    """Cover the bubble field with repeated fresh-touch WDA gestures.
+    """Cover the bubble field with as few, as long WDA gestures as the window allows.
 
     Starts on the caller's verified tap rather than on a read SWIPE prompt.
     Polling for that prompt cost a screenshot plus an OCR per sample, which on
@@ -1249,32 +1400,86 @@ async def charged_minigame(
 
     Coverage is bounded by the clock, not by a segment count, because iOS
     gesture cost differs far too much between handsets for a fixed raster to
-    span the same window on both.
+    span the same window on both.  Slices are sized from this phone's own
+    measured gesture cost, so none is begun that would overrun.
     """
     segments = android_gbl.minigame_segments(
         device.viewport["width"], device.viewport["height"]
     )
-    chunk_size = max(1, len(segments) // 6)
-    deadline = asyncio.get_event_loop().time() + seconds
+    path = minigame_path(segments, device.viewport["width"])
+    samples = _SLICE_COSTS.setdefault(str(getattr(device, "label", "iPhone")), [])
+    loop = asyncio.get_event_loop()
+    opened = loop.time()
+    deadline = opened + seconds
+    cursor = 0
+    gestures = 0
+    covered = 0
+
+    def report(now: float) -> None:
+        log(device, f"  Charged minigame swept {gestures} gesture(s), {covered} point(s) in "
+            f"{now - opened:.1f}s at {move_ms}ms a move")
+
+    move_ms = minigame_move_ms(samples)
     while True:
-        for offset in range(0, len(segments), chunk_size):
-            points: list[list[int]] = []
-            for x1, y1, x2, y2 in segments[offset:offset + chunk_size]:
-                start = [x1, y1]
-                if not points or points[-1] != start:
-                    points.append(start)
-                points.append([x2, y2])
-            await device.trace_path(points)
-            await wait(device, 0.06, use_modifier=False)
-            if asyncio.get_event_loop().time() >= deadline:
-                return
+        now = loop.time()
+        size = affordable_points(samples, deadline - now, move_ms)
+        if gestures == 0:
+            # The first gesture always goes; with nothing measured yet it is a
+            # short probe that later slices are sized from.
+            size = max(size, MINIGAME_POINTS_PER_GESTURE)
+        elif size < 2 or now >= deadline:
+            report(now)
+            return
+        # Slices overlap by one point, so each fresh press lands where the
+        # last one lifted and the raster has no gaps; the path repeats.
+        points = [path[(cursor + index) % len(path)] for index in range(size)]
+        cursor = (cursor + size - 1) % len(path)
+        began = loop.time()
+        await device.trace_path(points, move_ms)
+        await wait(device, 0.06, use_modifier=False)
+        ended = loop.time()
+        gestures += 1
+        covered += size - (1 if gestures > 1 else 0)
+        samples.append((size, ended - began, move_ms))
+        del samples[:-MINIGAME_COST_SAMPLES]
+        if ended >= deadline:
+            report(ended)
+            return
 
 
-async def read_charged_prompt(device: IOSGBLDevice) -> str | None:
-    """Read GET READY/SWIPE off the battlefield, as gbl_android does."""
+async def read_charged_rating(device: IOSGBLDevice) -> str | None:
+    """The game's own grade for the swipe, read a few times while its banner shows.
+
+    3 Dec: a single read after a Dynamax Cannon missed the banner, and the
+    move went unrecorded.  A miss is now reported rather than dropped.
+    """
+    for _ in range(RATING_READS):
+        image = await device.screenshot()
+        if image is None:
+            continue
+        if TRACE_DIR is not None:
+            save_trace(image, "charge-result", None)
+        try:
+            boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+        except gbl_vision.VisionOCRError:
+            continue
+        rating = android_gbl.charged_minigame_rating(boxes)
+        if rating is not None:
+            return rating
+    return None
+
+
+async def read_charged_prompt(
+    device: IOSGBLDevice,
+) -> tuple[str | None, Image.Image | None]:
+    """Read GET READY/SWIPE off the battlefield, as gbl_android does.
+
+    The screenshot comes back with the label, so a missed caption can still be
+    checked against the buttons it was taken over.
+    """
     image = await device.screenshot()
     if image is None:
-        return None
+        return None, None
     crop = (
         int(image.width * 0.08),
         int(image.height * 0.12),
@@ -1284,8 +1489,24 @@ async def read_charged_prompt(device: IOSGBLDevice) -> str | None:
     try:
         boxes = await asyncio.to_thread(gbl_vision.recognize, image, crop)
     except gbl_vision.VisionOCRError:
-        return None
-    return android_gbl.charged_prompt_label(boxes)
+        return None, image
+    return android_gbl.charged_prompt_label(boxes), image
+
+
+def charged_buttons_gone(image: Image.Image) -> bool:
+    """Whether the charged buttons have gone dark with no shield prompt up.
+
+    gbl_android's second launch proof.  The caption is up for about a second
+    and a Pro Max screenshot plus OCR eats most of it: on 2 Dec 5 of the Pro
+    Max's 13 launches and 27% of the SE's were called misses, the minigame got
+    no sweep at all -- the user watched four bubbles popped by fast-attack taps
+    in a whole Kyogre battle -- and nothing was graded.  A shield prompt also
+    hides the buttons and swallows the tap, so it is ruled out first.
+    """
+    frame = raw_frame(image)
+    if find_shield_point(frame) is not None:
+        return False
+    return not android_gbl.charged_move_ready(frame, charged_disc_rows(frame))
 
 
 async def launch_charged_move(
@@ -1317,7 +1538,11 @@ async def launch_charged_move(
         await device.tap(target_point)
         for _ in range(android_gbl.CHARGED_LAUNCH_POLLS):
             await wait(device, android_gbl.CHARGED_LAUNCH_CONFIRM, use_modifier=False)
-            if await read_charged_prompt(device) is not None:
+            label, image = await read_charged_prompt(device)
+            if label is not None:
+                return True, attempt
+            if image is not None and charged_buttons_gone(image):
+                log(device, "  Charged move launch read off the dark buttons")
                 return True, attempt
     return False, attempts
 
@@ -1520,6 +1745,21 @@ async def recover_to_gbl(
         point = _menu_battle_point(device, image, frame, boxes)
         log(device, f"  Main menu is up; taking BATTLE back to GBL at {point}")
         await device.tap(point)
+        return
+
+    safety = gbl_vision.safety_notice_point(boxes, image)
+    if safety is not None:
+        target = device.logical_point(safety, image)
+        log(device, f"  Start-up safety warning; pressing OK at {target}")
+        await device.tap(target)
+        await wait(device, android_gbl.MENU_SETTLE)
+        return
+    rejoin = gbl_vision.party_play_rejoin_point(boxes)
+    if rejoin is not None:
+        target = device.logical_point(rejoin, image)
+        log(device, f"  Continue Party Play? prompt; tapping REJOIN PARTY at {target}")
+        await device.tap(target)
+        await wait(device, android_gbl.MENU_SETTLE)
         return
 
     if android_gbl.teal_result_ready(frame):
@@ -1859,6 +2099,10 @@ async def prepare_best_party(
 # the same rise from wherever the ball is lands on the Pokemon, which stands at
 # about 0.46h on both phones.
 ENCOUNTER_THROW_RISE = 0.46
+# One strength fits one distance: the SE's flick sailed over a close Growlithe 24
+# times running, each miss the same as the last (22 Dec 2026). Each miss moves on
+# to the next strength, softer ones first, then round again.
+ENCOUNTER_FLICK_RISES = (ENCOUNTER_THROW_RISE, 0.38, 0.32, 0.42, 0.27)
 ENCOUNTER_THROW_CEILING = 0.10  # never flick off the top of the screen
 ENCOUNTER_THROW_STEPS = 10
 ENCOUNTER_THROW_MS = 26         # per step, so the moto's proven ~260ms flick
@@ -1897,7 +2141,17 @@ ENCOUNTER_FLEE_Y = 0.081
 # and hands it a fresh budget. A live SE run spent 11 Great Balls that way in
 # half an hour, re-offered the same CP 240 Marill forever, and played 2 battles
 # out of 40. Past this many, it flees and never throws.
-ABANDONED_ENCOUNTER_LIMIT = 1
+# Fleeing does not forfeit a GBL reward: the COLLECT tile stays on the card
+# and pays the same encounter out again.  So `take_reward_encounter` reports a
+# flee through `outcome`, the count survives the trip back to the card, and once
+# it reaches the limit the leg stops ("Reward catch abandoned") -- the next set
+# cannot start until the reward is caught.  Before this, every flee reset the
+# count and the moto spent ~75 balls on one Regidrago (26 Nov).
+ABANDONED_ENCOUNTER_LIMIT = android_gbl.ABANDONED_ENCOUNTER_LIMIT
+
+# Extra looks before a held thing is called an item rather than a ball.
+HAND_RELOOKS = 3
+HAND_RELOOK_GAP = 0.35
 
 
 async def throw_ball(
@@ -1908,8 +2162,12 @@ async def throw_ball(
     step_ms: int = ENCOUNTER_THROW_MS,
     trust_hand: bool = False,
     aim_x: Any = None,
+    report: dict | None = None,
 ) -> bool:
     """Flick the encounter ball straight up the screen.  Says whether it went.
+
+    `report`, when given, gets `hand_refused` set when the ball-or-item test
+    turned the flick down, so the caller can tell that from a missing ball.
 
     `aim_x(ball, end_y, viewport)` leans the flick sideways to the x it
     returns, in points; GBL leaves it unset and keeps the straight flick.
@@ -1930,12 +2188,26 @@ async def throw_ball(
     if ball is None:
         return False
     if not trust_hand and not excellent_throw_ios.ball_in_hand(image, viewport):
+        # A Great Ball bobbing forward shows only its blue top, and one glance
+        # at that swapped a good ball out throw after throw (SE, 22 Dec 2026).
+        for _ in range(HAND_RELOOKS):
+            await asyncio.sleep(HAND_RELOOK_GAP)
+            again = await device.screenshot()
+            if again is None:
+                continue
+            seen = excellent_throw_ios.locate_throw_ball(again, viewport)
+            if seen is not None and excellent_throw_ios.ball_in_hand(again, viewport):
+                image, ball, trust_hand = again, seen, True
+                break
+    if not trust_hand and not excellent_throw_ios.ball_in_hand(image, viewport):
         # `locate_throw_ball` matches a held berry as happily as a ball -- it
         # scored 0.99 on one -- so without this the flick throws the berry, and
         # a thrown berry never catches anything.  Asked as "is this a ball"
         # rather than "is this a Nanab", which was blind to every other berry.
         # False sends the caller back for a fresh frame, where the ball will be.
         log(device, "  An item is in hand, not a ball; taking the ball back")
+        if report is not None:
+            report["hand_refused"] = True
         await swap_to_ball(device, image)
         return False
     end_y = max(
@@ -2148,15 +2420,48 @@ def open_excellent_thrower(device: IOSGBLDevice) -> ExcellentThrower | None:
     return thrower
 
 
+def reward_flick_aim(
+    device: IOSGBLDevice, image: Image.Image, boxes: list[gbl_vision.OCRBox] | None
+) -> Any:
+    """The sideways lean for a reward flick, or None to flick straight.
+
+    The plate rides with the Pokemon.  A Frillish drifting to the right edge
+    took twelve straight-up flicks on the SE (4 Dec 2026) and stopped the leg;
+    the catch routine has aimed its flicks at the plate since 3 Nov.  Only the
+    plate is aimed at: the ball count the encounter is also recognised by sits
+    under the ball, not the Pokemon.
+    """
+    if not boxes:
+        return None
+    plate = gbl_vision.encounter_plate(boxes, image.height, image.width)
+    if plate is None:
+        return None
+    target = tuple(device.logical_point((plate.center_x, plate.center_y), image))
+
+    def aim_x(ball: Any, end_y: int, viewport: tuple[int, int]) -> int:
+        from . import excellent_throw_android
+
+        return excellent_throw_android.aimed_end_x(ball, end_y, viewport, target)
+
+    return aim_x
+
+
 async def send_throw(
-    device: IOSGBLDevice, thrower: ExcellentThrower | None, image: Image.Image
+    device: IOSGBLDevice,
+    thrower: ExcellentThrower | None,
+    image: Image.Image,
+    boxes: list[gbl_vision.OCRBox] | None = None,
+    *,
+    trust_hand: bool = False,
+    report: dict | None = None,
+    rise: float = ENCOUNTER_THROW_RISE,
 ) -> bool:
     """One ball at the reward Pokemon: the excellent routine, else the flick.
 
     Says whether a ball went, which the caller counts against its budget.  The
     fallback matters more than it looks: the flick catches nothing reliably, but
     it does end the encounter, and an encounter that never ends strands every
-    remaining set behind it.
+    remaining set behind it.  `boxes`, read off `image`, aim the flick.
     """
     if thrower is not None and not thrower.refused:
         try:
@@ -2174,7 +2479,18 @@ async def send_throw(
         fresh = await device.screenshot()
         if fresh is not None:
             image = fresh
-    return await throw_ball(device, image)
+            try:
+                boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+            except gbl_vision.VisionOCRError:
+                boxes = None
+    return await throw_ball(
+        device,
+        image,
+        rise=rise,
+        trust_hand=trust_hand,
+        aim_x=reward_flick_aim(device, image, boxes),
+        report=report,
+    )
 
 
 async def feed_before_flick(
@@ -2222,7 +2538,8 @@ def encounter_marker(
 
 
 async def take_reward_encounter(
-    device: IOSGBLDevice, spend_balls: bool = True
+    device: IOSGBLDevice, spend_balls: bool = True,
+    report: dict | None = None,
 ) -> bool:
     """Catch what a finished set pays out, and get back to the card behind it.
 
@@ -2243,6 +2560,10 @@ async def take_reward_encounter(
     """
     throws = 0
     misfires = 0
+    # A refusal swaps a ball in, so a second one in a row is the ball test
+    # misreading the ball (catch_ios, 5 Oct).  On 3 and 4 Dec the SE refused
+    # every other reward flick this way and spent a swap on each.
+    hand_refusals = 0
     thrower: ExcellentThrower | None = None
     # Closing a refused thrower is not enough to be rid of it: the open below
     # fires on any read that finds no thrower, so it would be built again, from
@@ -2279,13 +2600,13 @@ async def take_reward_encounter(
 
             plate = encounter_marker(boxes, image)
             if plate is not None:
-                if gbl_vision.ENCOUNTER_PLATE.search(gbl_vision.normalize(plate.text)):
+                if gbl_vision.encounter_plate_text(plate.text):
                     named = plate.text.strip()
-                if (
-                    throws >= ENCOUNTER_THROWS
-                    or misfires >= ENCOUNTER_MISFIRES
-                    or not spend_balls
-                ):
+                # Never flee a reward while spending balls (user, 17 Dec 2026).
+                # A throw that will not send is retried from a fresh read.
+                if misfires >= ENCOUNTER_MISFIRES and spend_balls:
+                    misfires = 0
+                if not spend_balls:
                     # Returning here is what trapped the SE: the caller sees the
                     # same plate on its next read and calls back in with a fresh
                     # budget. Walk away instead, and let the loop below confirm
@@ -2297,6 +2618,8 @@ async def take_reward_encounter(
                     else:
                         reason = "cannot be thrown at"
                     log(device, f"  {named} {reason}; fleeing")
+                    if report is not None:
+                        report["fled"] = True
                     flee = encounter_flee_point(device)
                     await device.tap(flee)
                     await wait(device, android_gbl.MENU_SETTLE)
@@ -2316,7 +2639,12 @@ async def take_reward_encounter(
                 log(device, f"  Set reward is a catch: {named}, throw {throws + 1}")
                 if feeder is not None and berry == "silver":
                     image = await feed_before_flick(device, *feeder, image, throws + 1)
-                thrown = await send_throw(device, thrower, image)
+                hand: dict = {}
+                thrown = await send_throw(
+                    device, thrower, image, boxes,
+                    trust_hand=hand_refusals >= 1, report=hand,
+                        rise=ENCOUNTER_FLICK_RISES[throws % len(ENCOUNTER_FLICK_RISES)],
+                )
                 if thrower is not None and thrower.refused:
                     # Drop it for the rest of the encounter rather than pay the
                     # lock's minute, and a Nanab, to be refused again per throw.
@@ -2329,9 +2657,12 @@ async def take_reward_encounter(
                     flicking = True
                 if not thrown:
                     misfires += 1
+                    if hand.get("hand_refused"):
+                        hand_refusals += 1
                     await wait(device, android_gbl.POLL_GAP, use_modifier=False)
                     continue
                 misfires = 0
+                hand_refusals = 0
                 throws += 1
                 await wait(device, ENCOUNTER_SETTLE, use_modifier=False)
                 continue
@@ -2463,6 +2794,7 @@ async def play_device(
     )
     battle_reads = 0
     unknown = 0
+    unknown_restarted = False
     abandoned = 0
     teal_reads = 0
     saw_result = False
@@ -2737,6 +3069,28 @@ async def play_device(
             )
             await wait(device, android_gbl.MENU_SETTLE)
             continue
+        if state in ("safety_notice", "party_play") and point is not None:
+            battle_imminent = False
+            if attacking:
+                played += 1
+                interrupted += 1
+                log(device, f"Battle {played}/{count} over (interrupted)")
+                attacking = False
+                if played >= count:
+                    break
+            armed = False
+            saw_league = False
+            saw_result = False
+            reward_scrolls = 0
+            unknown = 0
+            teal_reads = 0
+            if state == "safety_notice":
+                log(device, f"  Start-up safety warning; pressing OK at {point}")
+            else:
+                log(device, f"  Continue Party Play? prompt; tapping REJOIN PARTY at {point}")
+            await device.tap(point)
+            await wait(device, android_gbl.MENU_SETTLE)
+            continue
         if state != "battle":
             # The guard above had its look at this screen and passed on it, so
             # whatever matchmaking promised has been overtaken by a menu.
@@ -2996,6 +3350,9 @@ async def play_device(
                 on_party = android_gbl.party_screen(
                     frame, pixel_point, PARTY_PILL_Y, PARTY_TOP_MAX
                 ) or android_gbl.party_screen_ocr(menu_boxes)
+                if on_party and goplus_schedule.worker_due():
+                    log(device, goplus_schedule.CHECKPOINT)
+                    break
                 if on_party and wanted_league is not None and not league_confirmed:
                     # Reaching a party screen without having chosen a league
                     # means the set was already running when this leg started.
@@ -3143,14 +3500,13 @@ async def play_device(
         if not armed and not attacking and menu_boxes \
                 and (encounter_marker(menu_boxes, image) is not None
                      or gbl_vision.pokemon_page_visible(menu_boxes)):
-            if await take_reward_encounter(
-                device, spend_balls=abandoned < ABANDONED_ENCOUNTER_LIMIT
-            ):
+            outcome: dict = {}
+            # Keep throwing until it is caught: never flee a reward.
+            returned = await take_reward_encounter(device, report=outcome)
+            if returned:
                 unknown = 0
                 abandoned = 0
                 await wait(device, android_gbl.MENU_SETTLE)
-            else:
-                abandoned += 1
             continue
 
         # The shield prompt names itself, and it is drawn nowhere but on a
@@ -3173,11 +3529,58 @@ async def play_device(
             await wait(device, android_gbl.POLL_GAP, use_modifier=False)
             continue
 
+        if not armed and not attacking \
+                and not gbl_vision.gbl_card_visible(menu_boxes) \
+                and not android_gbl.picker_screen(menu_boxes) \
+                and not android_gbl.picker_body_screen(menu_boxes):
+            header_live = gbl_vision.battle_header_visible(menu_boxes, image.width, image.height)
+            if not header_live and unknown >= 1 \
+                    and not gbl_home_recovery.on_map(image) \
+                    and not gbl_home_recovery.main_menu_open(image):
+                header_crop = (0, 0, image.width, int(image.height * gbl_vision.BATTLE_HEADER_BOTTOM))
+                try:
+                    header_boxes = await asyncio.to_thread(
+                        gbl_vision.recognize, image, header_crop
+                    )
+                except gbl_vision.VisionOCRError:
+                    header_boxes = []
+                header_live = gbl_vision.battle_header_visible(
+                    header_boxes, image.width, image.height
+                )
+            if header_live:
+                log(device, "  Battle header visible: this is a battlefield, arming the loop")
+                armed = True
+                unknown = 0
+                await wait(device, android_gbl.POLL_GAP, use_modifier=False)
+                continue
+
         if not armed:
             unknown += 1
             if unknown >= android_gbl.UNKNOWN_LIMIT:
+                # One cold start before giving up, as on Android (moto, 4 Dec):
+                # it lands on the map, which the walk back to GBL knows.
+                if not unknown_restarted:
+                    unknown_restarted = True
+                    log(device, f"  Unrecognised screen {unknown} reads; restarting Pokemon GO")
+                    if await device.restart_game():
+                        unknown = 0
+                        continue
                 log(device, f" Unrecognised screen {unknown} reads; stopping without tapping")
                 break
+            safety = gbl_vision.safety_notice_point(menu_boxes, image)
+            if safety is not None:
+                target = device.logical_point(safety, image)
+                log(device, f"  Start-up safety warning; pressing OK at {target}")
+                await device.tap(target)
+                await wait(device, android_gbl.MENU_SETTLE)
+                continue
+            rejoin = gbl_vision.party_play_rejoin_point(menu_boxes)
+            if rejoin is not None:
+                target = device.logical_point(rejoin, image)
+                log(device, f"  Continue Party Play? prompt; tapping REJOIN PARTY at {target}")
+                await device.tap(target)
+                await wait(device, android_gbl.MENU_SETTLE)
+                continue
             # The map is the screen a dropped run lands on, and it is worth
             # naming before anything else here: walked back, it costs two taps,
             # and left unnamed it costs the rest of the day.
@@ -3506,19 +3909,8 @@ async def play_device(
             if launched:
                 log(device, f"  Charged move launch verified after {attempts} tap(s)")
                 await charged_minigame(device)
-                rating_image = await device.screenshot()
-                if rating_image is not None:
-                    if TRACE_DIR is not None:
-                        save_trace(rating_image, "charge-result", None)
-                    try:
-                        rating_boxes = await asyncio.to_thread(
-                            gbl_vision.recognize, rating_image
-                        )
-                    except gbl_vision.VisionOCRError:
-                        rating_boxes = []
-                    rating = android_gbl.charged_minigame_rating(rating_boxes)
-                    if rating is not None:
-                        log(device, f"  Charged minigame: {rating}")
+                rating = await read_charged_rating(device)
+                log(device, f"  Charged minigame: {rating or 'grade not read'}")
                 battle_reads += 1
                 continue
             log(device, "  Charged move tap did not launch; resuming fast attacks")

@@ -96,7 +96,6 @@ class ReviewPolicy:
     # The receiver additionally keeps its return-pool families, which it
     # spends as trade currency. None means the same as trash_species.
     receiver_trash_species: set[int] | None = None
-    registered_lucky: frozenset[int] = frozenset()
 
     def favorites(self, device, anchored_dex=None):
         device = trading_accounts.account_for(device)
@@ -133,16 +132,14 @@ class ReviewPolicy:
                 free &= self.registered_both
             strict = _species_term((*low_iv, _spent_or_species(free)), safe)
         else:
-            # Only garbage species. A traded copy can never be traded again,
-            # so it goes. An untraded one must be nearby and have a verified
-            # Lucky registration on the receiver. Hold priority targets and
-            # unknown registrations. A trade rerolls IVs.
+            # Already-traded copies cannot help the receiver. Reserve untraded
+            # Lucky targets and explicit priority species; ordinary Pokémon with
+            # no battle use are eligible regardless of distance or Perfect Dex gaps.
             trash = self.trash_species
-            free = trash.intersection(self.registered_lucky) - self.lucky - self.priority
+            free = trash - self.lucky - self.priority
             # Any IV short of 98%: a trade rerolls IVs, so a garbage species is
             # garbage at every IV. Two-perfect-stat spreads stay out until appraised.
-            strict = _species_term((*donor_review, *HIGH_IV_GUARD, "traded,distance-100",
-                                    _spent_or_species(free)), trash)
+            strict = _species_term((*donor_review, *HIGH_IV_GUARD, _spent_or_species(free)), trash)
         return {
             STRICT: strict,
             # This donor-only manual utility view can additionally include a
@@ -377,8 +374,7 @@ def load_policy(clear_path: Path, cfg: dict) -> ReviewPolicy:
     garbage = low_raid - _families(clear.NOTABLE_PVP_DEX | kept, children)
     receiver_garbage = garbage - _families(curated, children)
     return ReviewPolicy(receiver, names, low_raid, safe, lucky, hundo, priority, tuple(filters), tuple(donor),
-                        tuple(donors), forms, family_names, registered_both, garbage, receiver_garbage,
-                        registered_lucky=lucky_status.registered)
+                        tuple(donors), forms, family_names, registered_both, garbage, receiver_garbage)
 
 
 def _anchor_path(device, predicate=PREVIOUS_ANCHOR):

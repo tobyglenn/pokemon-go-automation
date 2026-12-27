@@ -17,6 +17,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import signal
@@ -484,6 +485,32 @@ def ios_connected_udids() -> set[str]:
         return set()
 
 
+def _usb_excludes_iphones() -> bool:
+    """Skip Xcode only if two independent USB inventories agree there is no iPhone."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/ioreg", "-p", "IOUSB", "-r", "-c", "IOUSBHostDevice", "-d", "1", "-a"],
+            capture_output=True, timeout=2, check=False,
+        )
+        if result.returncode or not isinstance(result.stdout, bytes):
+            return False
+        entries = plistlib.loads(result.stdout)
+        if not isinstance(entries, list) or not entries:
+            return False
+        for device in entries:
+            if not isinstance(device, dict) or type(device.get("idVendor")) is not int:
+                return False
+            # Keep the full probe for Apple peripherals other than hubs or Macs.
+            if device["idVendor"] == 0x05AC and device.get("bDeviceClass") != 9 and device.get("USB Product Name") != "Mac":
+                return False
+        return not ios_attached_devices.usb_udids()
+    except (OSError, subprocess.TimeoutExpired, ValueError, plistlib.InvalidFileException,
+            ios_attached_devices.AttachedDeviceError):
+        return False
+
+
 def ios_connected_udids_or_raise() -> set[str]:
     """Every attached iPhone, or ProbeError if none of the three ways worked.
 
@@ -491,6 +518,8 @@ def ios_connected_udids_or_raise() -> set[str]:
     through all three used to return an empty set, which reads as "no iPhones
     are plugged in" -- the same lie the adb path told.
     """
+    if _usb_excludes_iphones():
+        return set()
     try:
         with tempfile.TemporaryDirectory(prefix="pokemon-fleet-devices-") as directory:
             output = Path(directory) / "devices.json"
@@ -630,6 +659,7 @@ def appium_launcher_candidates() -> list[Path]:
         candidates.append(Path(found))
     candidates.append(Path("/opt/homebrew/bin/appium"))
     candidates.append(ROOT / "node_modules" / ".bin" / "appium")
+    candidates.append(Path.home() / "appium-server" / "node_modules" / ".bin" / "appium")
     candidates.append(Path.home() / "ios-gifter" / "node_modules" / ".bin" / "appium")
     return candidates
 
@@ -2062,6 +2092,7 @@ async def guard_trade_state(
     history: dict[str, set[str]] = {}
     recoveries = 0
     reselections = 0
+    size_records = 0
     notices = 0
     # Rounds spent walking a phone home do not count against the guard's looks.
     # Picker -> lobby -> cancel dialog -> friend screen takes three of them,
@@ -2093,6 +2124,23 @@ async def guard_trade_state(
                     if any(gbl_vision.normalize(box.text).replace(" ", "") == "keepone" for box in boxes):
                         raise TradeStopped(f"{controller.spec.name}: selected Pokémon carries the Keep One tag")
             return
+
+        if expected == "post_trade" and size_records < NOTICE_DISMISS_ROUNDS:
+            covered = [
+                controller
+                for controller, image, matched in zip(controllers, images, matches)
+                if not matched
+                and controller.point("X_BTN") is not None
+                and await asyncio.to_thread(cross.size_record_card, image)
+            ]
+            if covered:
+                size_records += 1
+                allowance = min(allowance + 1, cross.STATE_GUARD_ATTEMPTS + NOTICE_DISMISS_ROUNDS)
+                for controller in covered:
+                    print(f"  {controller.spec.name} is showing “New Size Record” — closing it")
+                    await controller.tap_step("X_BTN")
+                await sleep(cross.STATE_GUARD_DELAY)
+                continue
 
         # A notice the game raised by itself — "New Mega Level available!" on
         # the post-trade card — is not the trade going wrong. The screen the
@@ -2759,6 +2807,10 @@ def main() -> int:
         else (getattr(args, "devices", None) or ["all"])
     )
     allow_unready = bool(getattr(args, "plan", False)) or args.command == "battle-check"
+    # A trade with no --pair uses the two phones attached here; its plan must
+    # pick the same pair the real run will, not every configured phone.
+    if args.command == "trade" and list(names) == ["all"]:
+        allow_unready = False
     specs = select_devices(
         fleet,
         names,

@@ -54,6 +54,12 @@ class EncounterBehindBattleTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_battlefield_with_no_ball_is_left_alone(self) -> None:
         self.assertIsNone(await self.read([box("Kyurem", 0.40)], [], None))
 
+    async def test_a_mid_battle_plate_false_positive_with_live_header_is_ignored(self) -> None:
+        header = [box("CP 3220", 0.05), box("Dialga", 0.05)]
+        self.assertIsNone(
+            await self.read([box("CP 100", 0.36)], header, None)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

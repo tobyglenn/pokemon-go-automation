@@ -78,37 +78,40 @@ class ManualReviewTests(unittest.TestCase):
         self.assertFalse(matches(pub[review.PRIORITY_TRADES], 5, {"2*", "traded"}))
 
     def test_garbage_trash_takes_any_iv_below_98_but_only_garbage_species(self):
-        # Garbage 1-8 (Lucky gaps 2 and 4, priority 5); 9 is a useful species.
+        # Garbage 1-8 (Lucky gaps 2 and 4, Perfect gaps 3 and 4, priority 5).
         self.policy.trash_species = set(range(1, 9))
-        self.policy.registered_lucky = frozenset({3, 5, 6, 9})
         strict = self.policy.favorites("donor")[review.STRICT]
         iv = {"2attack", "3defense", "1hp"}   # an ordinary spread
         near = {"distance-100"} | iv
         # IVs reroll on trade: a 3-star garbage Pokemon goes like a 0-star one.
         for stars in ("0*", "2*", "3*"):
-            self.assertTrue(matches(strict, 3, near | {stars}))
+            self.assertTrue(matches(strict, 6, near | {stars}))
         # Never a useful species, at any IV or trade state.
         self.assertFalse(matches(strict, 9, near | {"1*"}))
         self.assertFalse(matches(strict, 9, {"1*", "traded"} | iv))
         # 98s and possible 98s stay: native 4*, the tag, two perfect stats.
-        self.assertFalse(matches(strict, 3, near | {"4*"}))
-        self.assertFalse(matches(strict, 3, {"distance-100", "3*", "4attack", "4defense", "1hp"}))
-        # A Lucky Dex gap or priority species waits for the receiver.
+        self.assertFalse(matches(strict, 6, near | {"4*"}))
+        self.assertFalse(matches(strict, 6, {"distance-100", "3*", "4attack", "4defense", "1hp"}))
+        # Lucky gaps and priority species wait for the receiver. A Perfect Dex
+        # gap alone does not keep an ordinary, low-utility Pokémon out of review.
         self.assertFalse(matches(strict, 2, near | {"2*"}))
+        self.assertTrue(matches(strict, 3, near | {"2*"}))
         self.assertFalse(matches(strict, 5, near | {"2*"}))
         self.assertTrue(matches(strict, 2, {"2*", "traded"} | iv))
-        # A far catch is FarTrade candy until it has been traded.
-        self.assertFalse(matches(strict, 6, {"2*"} | iv))
+        self.assertTrue(matches(strict, 3, {"2*", "traded"} | iv))
+        self.assertTrue(matches(strict, 6, {"2*"} | iv))
         self.assertTrue(matches(strict, 6, {"2*", "traded"} | iv))
-        self.assertFalse(matches(strict, 7, near | {"2*"}))
+        self.assertTrue(matches(strict, 7, near | {"2*"}))
         self.assertTrue(matches(strict, 7, {"2*", "traded"} | iv))
 
-    def test_missing_lucky_evidence_keeps_untraded_garbage(self):
+    def test_size_and_max_forms_are_protected_in_the_broader_review(self):
         self.policy.trash_species = {6}
+        self.policy.filters += ("!xxs", "!xxl")
         strict = self.policy.favorites("donor")[review.STRICT]
         iv = {"2attack", "3defense", "1hp"}
-        self.assertFalse(matches(strict, 6, {"2*", "distance-100"} | iv))
-        self.assertTrue(matches(strict, 6, {"2*", "traded"} | iv))
+        self.assertTrue(matches(strict, 6, {"2*"} | iv))
+        for tag in ("xxs", "xxl", "dynamax", "gigantamax"):
+            self.assertFalse(matches(strict, 6, {"2*", tag} | iv))
 
     def test_receiver_garbage_trash_needs_a_kept_specimen_and_spares_return_pools(self):
         self.policy.trash_species = set(range(1, 10))

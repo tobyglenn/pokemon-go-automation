@@ -368,7 +368,7 @@ class TransientScreenTests(unittest.TestCase):
 
     _points = staticmethod(LatePaintingGiftTests._points)
 
-    def _run(self, saturation_at, open_waiting=True):
+    def _run(self, saturation_at, open_waiting=True, *, postcard_after_send=False):
         points = self._points()
         screen = {"name": "card" if open_waiting else "profile", "since": 0}
         taps: list[list[int]] = []
@@ -390,13 +390,13 @@ class TransientScreenTests(unittest.TestCase):
             if point == points["OPEN_BTN"]:
                 screen["name"] = "banner"
             elif point == points["SEND_GIFT_BTN"]:
-                screen["name"] = "picker"
-            elif point == points["FIRST_GIFT_BTN"]:
+                screen["name"] = "late-card" if postcard_after_send else "picker"
+            elif point == points["FIRST_GIFT_BTN"] and screen["name"] != "late-card":
                 screen["name"] = "selected"
             elif point == points["SEND_BTN"]:
                 screen["name"], screen["sent"] = "profile", True
             elif point == points["CLOSE_BTN"]:
-                screen["name"] = "profile" if screen["name"] == "picker" else "list"
+                screen["name"] = "profile" if screen["name"] in {"picker", "late-card"} else "list"
 
         with (
             mock.patch.object(gift_ios, "coordinates", return_value=points),
@@ -410,12 +410,20 @@ class TransientScreenTests(unittest.TestCase):
                 side_effect=lambda driver: screen["name"] == "list",
             ),
             mock.patch.object(gift_ios, "tap", side_effect=tap),
+            mock.patch.object(gift_ios, "incoming_postcard_visible", side_effect=lambda driver: screen["name"] == "late-card"),
             mock.patch.object(gift_ios.time, "sleep"),
         ):
             completed = gift_ios.run_gifts_v3(
                 object(), {}, 1, guard=False, dry_run=False, all_mode=True
             )
         return completed, taps, points
+
+    def test_late_incoming_postcard_is_closed_and_the_sweep_advances(self):
+        completed, taps, points = self._run(lambda *_: 0.0, open_waiting=False, postcard_after_send=True)
+        self.assertEqual(completed, 1)
+        self.assertEqual(taps.count(points["CLOSE_BTN"]), 2)
+        self.assertIn(points["NEXT_FRIEND_BTN"], taps)
+        self.assertNotIn(points["SEND_BTN"], taps)
 
     def test_the_daily_limit_banner_is_waited_out_not_closed(self) -> None:
         def saturation_at(screen, points, point):
@@ -1060,3 +1068,33 @@ class CrashAndKeyboardTests(_ut.TestCase):
         assert gift_ios.game_crashed(Exception(
             "Message: The application under test with bundle id 'com.nianticlabs.pokemongo' is not running, possibly crashed"))
         assert not gift_ios.game_crashed(Exception("socket hang up"))
+
+
+class OpenAndStampIOSTests(unittest.TestCase):
+    """"OPEN AND STAMP" is held with touchAndHold, in logical points."""
+
+    def test_the_stamp_button_is_held_until_it_goes(self):
+        from PIL import Image as _Image
+        from sources import gbl_vision as _vision, gift_ios as _gift
+
+        driver = mock.Mock()
+        driver.get_window_rect.return_value = {"width": 375, "height": 667}
+        label = [_vision.OCRBox("OPEN AND STAMP", 1.0, 250, 1100, 250, 60)]
+        with mock.patch.object(_gift, "screenshot_image", return_value=_Image.new("RGB", (750, 1334))), \
+                mock.patch.object(_gift.gbl_vision, "recognize", side_effect=[label, []]), \
+                mock.patch.object(_gift.time, "sleep"):
+            self.assertTrue(_gift.open_with_stamp(driver, {"CLOSE_BTN": [10, 20]}))
+        driver.execute_script.assert_called_once_with(
+            "mobile: touchAndHold", {"x": 188, "y": 565, "duration": 3.0})
+
+    def test_a_plain_open_is_not_held(self):
+        from PIL import Image as _Image
+        from sources import gbl_vision as _vision, gift_ios as _gift
+
+        driver = mock.Mock()
+        driver.get_window_rect.return_value = {"width": 375, "height": 667}
+        with mock.patch.object(_gift, "screenshot_image", return_value=_Image.new("RGB", (750, 1334))), \
+                mock.patch.object(_gift.gbl_vision, "recognize",
+                                  return_value=[_vision.OCRBox("OPEN", 1.0, 300, 1100, 150, 60)]):
+            self.assertFalse(_gift.open_with_stamp(driver, {}))
+        driver.execute_script.assert_not_called()

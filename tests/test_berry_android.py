@@ -139,3 +139,126 @@ class PickerBadgeTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RecheckCapTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_defender_on_a_greyed_disc_is_rechecked_at_most_twice(self):
+        # 6 Dec 2026: the OnePlus re-fed one gym's defenders for 50 minutes.
+        from sources import berry_android as berry
+        device = mock.Mock()
+        device.serial = "oneplus"
+        card = [True, False] * 8
+        feed = mock.AsyncMock(return_value=(10, None, "pinap"))
+        with mock.patch.object(berry, "pointer", new=mock.AsyncMock()), \
+                mock.patch.object(berry, "wait", new=mock.AsyncMock()), \
+                mock.patch.object(berry, "on_feed_screen", new=mock.AsyncMock(return_value=True)), \
+                mock.patch.object(berry, "card_fingerprint", new=mock.AsyncMock(return_value=card)), \
+                mock.patch.object(berry, "berry_offered", new=mock.AsyncMock(return_value=([1, 1], 10, 0.0))), \
+                mock.patch.object(berry, "feed_defender", new=feed), \
+                mock.patch.object(berry, "turn_card", new=mock.AsyncMock(return_value=True)), \
+                mock.patch.object(berry, "SPEND_CAPS", {}), mock.patch.object(berry, "SPEND_CAP", None), \
+                mock.patch.object(berry, "log"):
+            await berry.berry_process_one(device)
+        self.assertEqual(feed.await_count, 1 + berry.MAX_RECHECKS)
+
+
+class StoppedPhoneTests(unittest.IsolatedAsyncioTestCase):
+    """A phone that stopped was not fed, and the caller has to be told.
+
+    14 Dec 2026: the berry worker died on every gym with "index out of
+    range" -- a per-mille band in the config written as pixels -- and the
+    starter's gym step reported four gyms fed on a phone that fed none,
+    because the worker exited zero after logging the failure.
+    """
+
+    async def test_a_phone_that_stopped_is_named(self):
+        good = mock.Mock(); good.serial = "good"; good.label = "good"
+        bad = mock.Mock(); bad.serial = "bad"; bad.label = "bad"
+
+        async def gyms(device):
+            if device.serial == "bad":
+                raise IndexError("index out of range")
+            return 3
+
+        with mock.patch.object(berry_android, "berry_process_gyms", new=gyms), \
+                mock.patch.object(berry_android, "log"):
+            stopped = await berry_android.berry_process([good, bad])
+        self.assertEqual(stopped, ["bad"])
+
+    async def test_a_phone_that_did_not_stop_is_not_named(self):
+        phone = mock.Mock(); phone.serial = "good"; phone.label = "good"
+
+        async def gyms(device):
+            return 4
+
+        with mock.patch.object(berry_android, "berry_process_gyms", new=gyms), \
+                mock.patch.object(berry_android, "log"):
+            stopped = await berry_android.berry_process([phone])
+        self.assertEqual(stopped, [])
+
+    def test_a_stopped_phone_makes_the_worker_exit_non_zero(self):
+        with mock.patch.object(berry_android, "interface", return_value=["bad"]):
+            with self.assertRaises(SystemExit) as caught:
+                berry_android.main()
+        self.assertEqual(caught.exception.code, 1)
+
+    def test_a_clean_run_exits_zero(self):
+        with mock.patch.object(berry_android, "interface", return_value=[]):
+            self.assertIsNone(berry_android.main())
+
+
+class BandTests(unittest.TestCase):
+    """A band is per-mille of the screen height, and says so when it is not."""
+
+    def test_a_pixel_band_says_so_instead_of_crashing(self):
+        device = mock.Mock()
+        device.config = {"BERRY_DISC_Y": [2046, 2209]}
+        with self.assertRaises(berry_android.AutoBerryError) as caught:
+            berry_android.band_of(device, "BERRY_DISC_Y", (788, 845))
+        self.assertIn("BERRY_DISC_Y", str(caught.exception))
+        self.assertIn("per-mille", str(caught.exception))
+
+    def test_a_per_mille_band_is_read_as_a_fraction(self):
+        device = mock.Mock()
+        device.config = {"BERRY_DISC_Y": [875, 945]}
+        self.assertEqual(
+            berry_android.band_of(device, "BERRY_DISC_Y", (788, 845)),
+            (0.875, 0.945))
+
+    def test_a_missing_band_falls_back_to_the_default(self):
+        device = mock.Mock()
+        device.config = {}
+        self.assertEqual(
+            berry_android.band_of(device, "BERRY_DISC_Y", (788, 845)),
+            (0.788, 0.845))
+
+
+class PickerSheetTopTests(unittest.TestCase):
+    """Find bright and dimmed berry sheets while ignoring bright snow."""
+
+    @staticmethod
+    def _frame(width, height, row_fn):
+        data = bytearray(width * height * 4)
+        for y in range(height):
+            r, g, b = row_fn(y)
+            row = bytes((r, g, b, 255)) * width
+            data[y * width * 4:(y + 1) * width * 4] = row
+        return width, height, 0, bytes(data)
+
+    def test_detects_bright_white_sheet_with_dark_backdrop(self):
+        fr = self._frame(100, 100, lambda y: (245, 246, 249) if y >= 72 else (40, 48, 60))
+        self.assertEqual(berry_android.picker_sheet_top(*fr), 72)
+
+    def test_detects_dimmed_neutral_sheet_behind_active_berry(self):
+        # Measured on razr's Articuno encounter (23 Dec 2026): sheet RGB ~(185, 187, 192)
+        # under a darkened backdrop RGB ~(40, 48, 60).
+        fr = self._frame(100, 100, lambda y: (185, 187, 192) if y >= 82 else (40, 48, 60))
+        self.assertEqual(berry_android.picker_sheet_top(*fr), 82)
+
+    def test_rejects_bright_blue_winter_snow(self):
+        fr = self._frame(100, 100, lambda y: (208, 232, 250) if y >= 66 else (110, 150, 200))
+        self.assertIsNone(berry_android.picker_sheet_top(*fr))
+
+    def test_rejects_flat_light_background_without_edge(self):
+        fr = self._frame(100, 100, lambda y: (220, 222, 224))
+        self.assertIsNone(berry_android.picker_sheet_top(*fr))

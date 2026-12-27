@@ -239,6 +239,46 @@ class BiometricRetryTests(unittest.TestCase):
             self.assertEqual(calls, ["connect"])
             sleep_mock.assert_called_once_with(45.0)
 
+    def _connect_unplugged(self, fake_connect, clock):
+        with (
+            mock.patch.object(ios_wda_cleanup, "display_backlight", return_value=None),
+            mock.patch.object(ios_wda_cleanup, "device_requires_unlock", return_value=None),
+            mock.patch.object(ios_wda_cleanup.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(ios_wda_cleanup.time, "sleep",
+                              side_effect=lambda s: clock.__setitem__(0, clock[0] + s)),
+        ):
+            return ios_wda_cleanup.connect_with_retry(fake_connect, udid="PHONE-USB", name="SE")
+
+    def test_waits_for_a_phone_that_dropped_off_usb(self) -> None:
+        self.addCleanup(ios_wda_cleanup._usb_wait_spent.discard, "PHONE-USB")
+        answers = [RuntimeError("Unknown device or simulator UDID: 'PHONE-USB'")] * 2 + ["driver"]
+
+        def fake_connect():
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        clock = [0.0]
+        self.assertEqual(self._connect_unplugged(fake_connect, clock), "driver")
+        self.assertEqual(clock[0], 90.0)
+
+    def test_the_usb_wait_is_bounded_and_spent_once(self) -> None:
+        self.addCleanup(ios_wda_cleanup._usb_wait_spent.discard, "PHONE-USB")
+
+        def fake_connect():
+            raise RuntimeError("Unknown device or simulator UDID: 'PHONE-USB'")
+
+        clock = [0.0]
+        with self.assertRaisesRegex(RuntimeError, "Unknown device"):
+            self._connect_unplugged(fake_connect, clock)
+        first = clock[0]
+        self.assertGreater(first, 0)
+        self.assertLessEqual(first, ios_wda_cleanup.USB_WAIT_LIMIT_SECONDS)
+        with self.assertRaisesRegex(RuntimeError, "Unknown device"):
+            self._connect_unplugged(fake_connect, clock)
+        self.assertEqual(clock[0], first)
+
     def test_retry_on_wda_biometric_failure_until_success(self) -> None:
         attempts = 0
         def fake_connect():

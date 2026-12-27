@@ -98,6 +98,155 @@ class FramebufferTests(unittest.TestCase):
         self.assertIsNone(android_common.parse_framebuffer(self.frame(4, 4, 12)[:-1]))
 
 
+class CompressedCaptureTests(unittest.TestCase):
+    """A phone whose USB link cannot carry a raw framebuffer (moto-g, 21 Dec 2026)."""
+
+    def setUp(self) -> None:
+        android_common._COMPRESSED_SCREENS.clear()
+        self.addCleanup(android_common._COMPRESSED_SCREENS.clear)
+        # The mark lives on disk between runs, so it has to go between tests.
+        try:
+            android_common._png_marker("serial").unlink()
+        except OSError:
+            pass
+
+    def raw(self, width: int = 2, height: int = 3) -> bytes:
+        head = struct.pack("<III", width, height, 1) + (b"\0" * 4)
+        return head + bytes(width * height * 4)
+
+    def png(self, width: int = 2, height: int = 3) -> bytes:
+        import io
+
+        from PIL import Image
+
+        buffer = io.BytesIO()
+        Image.new("RGBA", (width, height), (10, 20, 30, 255)).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    def test_raw_read_is_used_when_it_works(self) -> None:
+        calls: list[str] = []
+
+        async def capture_screen(device, adb_binary, timeout, on_timeout=None):
+            calls.append("raw")
+            return self.raw()
+
+        async def capture_screen_png(device, adb_binary, timeout, on_timeout=None):
+            calls.append("png")
+            return self.png()
+
+        device = FakeDevice("serial", None)
+        with mock.patch.object(android_common, "capture_screen", capture_screen), \
+                mock.patch.object(android_common, "capture_screen_png", capture_screen_png):
+            frame = asyncio.run(android_common.capture_frame(device, "adb", 5))
+        self.assertIsNotNone(frame)
+        self.assertEqual(calls, ["raw"])
+        self.assertNotIn("serial", android_common.compressed_screens())
+
+    def test_a_truncated_raw_read_falls_back_to_png(self) -> None:
+        calls: list[str] = []
+
+        async def capture_screen(device, adb_binary, timeout, on_timeout=None):
+            calls.append("raw")
+            return b"short"          # a transfer cut off mid-flight
+
+        async def capture_screen_png(device, adb_binary, timeout, on_timeout=None):
+            calls.append("png")
+            return self.png()
+
+        device = FakeDevice("serial", None)
+        with mock.patch.object(android_common, "capture_screen", capture_screen), \
+                mock.patch.object(android_common, "capture_screen_png", capture_screen_png):
+            frame = asyncio.run(android_common.capture_frame(device, "adb", 5))
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame[:2], (2, 3))
+        self.assertEqual(calls, ["raw", "png"])
+        self.assertIn("serial", android_common.compressed_screens())
+
+    def test_a_phone_known_to_be_sick_is_not_read_raw_again(self) -> None:
+        calls: list[str] = []
+
+        async def capture_screen(device, adb_binary, timeout, on_timeout=None):
+            calls.append("raw")
+            return self.raw()
+
+        async def capture_screen_png(device, adb_binary, timeout, on_timeout=None):
+            calls.append("png")
+            return self.png()
+
+        device = FakeDevice("serial", None)
+        android_common._COMPRESSED_SCREENS.add("serial")
+        with mock.patch.object(android_common, "capture_screen", capture_screen), \
+                mock.patch.object(android_common, "capture_screen_png", capture_screen_png):
+            for _ in range(3):
+                self.assertIsNotNone(
+                    asyncio.run(android_common.capture_frame(device, "adb", 5)))
+        self.assertEqual(calls, ["png", "png", "png"])
+
+    def test_a_sick_link_is_remembered_between_runs(self) -> None:
+        # Every leg of a GBL day is a new process, so a mark that only lived
+        # in memory was lost at the leg boundary -- and the leg's first raw
+        # read took the phone off the USB bus again.
+        calls: list[str] = []
+
+        async def capture_screen(device, adb_binary, timeout, on_timeout=None):
+            calls.append("raw")
+            return b"short"
+
+        async def capture_screen_png(device, adb_binary, timeout, on_timeout=None):
+            calls.append("png")
+            return self.png()
+
+        device = FakeDevice("serial", None)
+        with mock.patch.object(android_common, "capture_screen", capture_screen), \
+                mock.patch.object(android_common, "capture_screen_png", capture_screen_png):
+            self.assertIsNotNone(
+                asyncio.run(android_common.capture_frame(device, "adb", 5)))
+            self.assertIn("serial", android_common.compressed_screens())
+            # A new process: nothing in memory, only the mark on disk.
+            android_common._COMPRESSED_SCREENS.clear()
+            calls.clear()
+            self.assertIsNotNone(
+                asyncio.run(android_common.capture_frame(device, "adb", 5)))
+        self.assertEqual(calls, ["png"])
+        self.assertIn("serial", android_common.compressed_screens())
+
+    def test_a_healthy_raw_read_clears_the_sick_mark(self) -> None:
+        async def capture_screen(device, adb_binary, timeout, on_timeout=None):
+            return self.raw()
+
+        async def capture_screen_png(device, adb_binary, timeout, on_timeout=None):
+            return self.png()
+
+        device = FakeDevice("serial", None)
+        android_common._COMPRESSED_SCREENS.add("serial")
+        with mock.patch.object(android_common, "capture_screen", capture_screen), \
+                mock.patch.object(android_common, "capture_screen_png", capture_screen_png):
+            # The compressed read is tried first and works, so the raw read
+            # never runs and the mark stays.
+            asyncio.run(android_common.capture_frame(device, "adb", 5))
+        self.assertIn("serial", android_common.compressed_screens())
+
+    def test_png_frame_is_rgba_pixels(self) -> None:
+        frame = android_common.parse_png_framebuffer(self.png(4, 5))
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame[0], 4)
+        self.assertEqual(frame[1], 5)
+        self.assertEqual(frame[2], 0)
+        self.assertEqual(len(frame[3]), 4 * 5 * 4)
+        self.assertEqual(frame[3][:4], bytes((10, 20, 30, 255)))
+
+    def test_a_truncated_png_is_not_a_frame(self) -> None:
+        self.assertIsNone(android_common.parse_png_framebuffer(self.png()[:40]))
+        self.assertIsNone(android_common.parse_png_framebuffer(b"not a png"))
+
+    def test_the_gbl_worker_reads_through_the_shared_capture(self) -> None:
+        from sources import gbl_android
+
+        self.assertIs(gbl_android.android_common.capture_frame,
+                      android_common.capture_frame)
+
+
 class AndroidInputTests(unittest.TestCase):
     def test_swipe_tap_is_a_tiny_swipe(self) -> None:
         device = FakeDevice("serial", None)

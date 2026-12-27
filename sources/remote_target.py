@@ -36,6 +36,7 @@ from . import (
     device_owners,
     fleet_entrypoint,
     gbl_home_recovery as home,
+    gbl_vision,
     ios_wda_cleanup,
     pokemon_fleet,
     starter,
@@ -49,7 +50,7 @@ def _decode_png(b64_data: str) -> Image.Image:
 
 def _encode_png(image: Image.Image) -> str:
     buf = io.BytesIO()
-    image.save(buf, format="PNG")
+    image.save(buf, format="PNG", compress_level=1)
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -197,6 +198,8 @@ class RemoteTarget(home.Target):
         self._lock = threading.RLock()
         self._closed = False
         self._req_id = 0
+        self._screen_ocr = bool((ready or {}).get("screen_ocr"))
+        self._can_enable_usb = bool((ready or {}).get("fast_usb_screens"))
         self.front_package = self._get_front_package if platform == "android" else None
         self.device = (
             _RemoteIOSDevice(
@@ -299,6 +302,22 @@ class RemoteTarget(home.Target):
         res = await self._call({"cmd": "screenshot"}, timeout=60.0)
         return _decode_png(str(res["png"]))
 
+    async def enable_trade_screens(self) -> None:
+        if self._can_enable_usb:
+            await self._call({"cmd": "enable_trade_screens"})
+            self._can_enable_usb = False
+
+    async def read_screen(self) -> tuple[Image.Image, list[gbl_vision.OCRBox]]:
+        if self._screen_ocr:
+            res = await self._call({"cmd": "screenshot", "ocr": True}, timeout=90.0)
+            image = _decode_png(str(res["png"]))
+            if isinstance(res.get("boxes"), list):
+                return image, [gbl_vision.OCRBox(**box) for box in res["boxes"]]
+            self._screen_ocr = False
+        else:
+            image = await self.screenshot()
+        return image, await asyncio.to_thread(gbl_vision.recognize, image)
+
     async def tap(self, point: list[int]) -> None:
         await self._call({"cmd": "tap", "point": [int(point[0]), int(point[1])]}, timeout=30.0)
 
@@ -340,6 +359,16 @@ class RemoteTarget(home.Target):
         res = await self._call({"cmd": "restore"}, timeout=60.0)
         self.restored_cold = bool(res.get("restored_cold"))
         return bool(res.get("acted"))
+
+    async def restart_game(self) -> None:
+        # Use the existing Android bridge so an older Android worker can recover.
+        if self.platform == "android":
+            stopped = await asyncio.to_thread(self._adb, "shell", "am", "force-stop", home.GAME_PACKAGE)
+            if stopped.returncode:
+                raise home.HomeRecoveryError(f"{self.label}: could not quit Pokémon GO")
+            await self.restore()
+        else:
+            await self._call({"cmd": "restart_game"})
 
     def _close_sync(self) -> None:
         if self._closed:
@@ -415,9 +444,27 @@ async def open_fleet_phone(
 
 async def _handle_command(target: home.Target, spec: pokemon_fleet.DeviceSpec, req: dict[str, Any]) -> dict[str, Any]:
     cmd = req.get("cmd")
+    if cmd == "enable_trade_screens":
+        if isinstance(target, home.AndroidTarget) and ":" not in target.serial:
+            target.fast_usb_screens = True
+            return {"ok": True}
+        raise home.HomeRecoveryError("Fast USB capture requires a wired Android target")
     if cmd == "screenshot":
         image = await target.screenshot()
-        return {"ok": True, "png": _encode_png(image)}
+        raw = getattr(target, "_last_raw_png", None)
+        if raw is not None and raw[0] == id(image):
+            png_b64 = base64.b64encode(raw[1]).decode("ascii")
+        else:
+            png_b64 = _encode_png(image)
+        result = {"ok": True, "png": png_b64}
+        if req.get("ocr") is True:
+            try:
+                boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+                result["boxes"] = [vars(box) for box in boxes]
+            except (gbl_vision.VisionOCRError, OSError, subprocess.SubprocessError):
+                # Return the captured frame even if Vision cannot run on this host.
+                result["boxes"] = None
+        return result
     if cmd == "tap":
         point = [int(req["point"][0]), int(req["point"][1])]
         size = req.get("size")
@@ -429,6 +476,9 @@ async def _handle_command(target: home.Target, spec: pokemon_fleet.DeviceSpec, r
     if cmd == "restore":
         acted = await target.restore()
         return {"ok": True, "acted": bool(acted), "restored_cold": bool(target.restored_cold)}
+    if cmd == "restart_game":
+        await target.restart_game()
+        return {"ok": True}
     if cmd == "front_package":
         if spec.platform == "android":
             pkg = await asyncio.to_thread(target.front_package)
@@ -509,7 +559,7 @@ async def _handle_command(target: home.Target, spec: pokemon_fleet.DeviceSpec, r
         for btn in buttons or ():
             if await asyncio.to_thread(btn.is_displayed):
                 await asyncio.to_thread(btn.click)
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(0.6)
                 tapped = True
                 break
         return {"ok": True, "tapped": tapped}
@@ -552,7 +602,10 @@ async def _serve_device(device_name: str, proto_out: Any) -> int:
     with pokemon_fleet.acquire_device_locks([spec]):
         target = await home.open_target(spec.name)
         try:
-            ready: dict[str, Any] = {"ok": True, "ready": True, "platform": spec.platform, "label": target.label}
+            ready: dict[str, Any] = {"ok": True, "ready": True, "platform": spec.platform,
+                                    "label": target.label, "screen_ocr": True}
+            if isinstance(target, home.AndroidTarget) and ":" not in target.serial:
+                ready["fast_usb_screens"] = True
             if spec.platform == "ios":
                 ready["viewport"] = dict(target.device.viewport)
                 ready["wda_port"] = int(

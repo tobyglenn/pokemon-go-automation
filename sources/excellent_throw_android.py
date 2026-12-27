@@ -125,6 +125,8 @@ NANAB_FEED_TAPS = 2     # the second is for a tap that missed a moving berry
 ADB_BINARY = Path(__file__).resolve().parent.parent / "adb"
 ADB_PATH = str(ADB_BINARY) if ADB_BINARY.exists() else "adb"
 SCREENCAP_TIMEOUT = 10
+SCREENCAP_RETRIES = 3
+SCREENCAP_RETRY_DELAY = 0.5
 
 
 class AndroidExcellentThrowError(RuntimeError):
@@ -192,21 +194,35 @@ class AndroidDevice:
         buffer.  The ring can only be read from a frame captured while the ball
         is still held, so the capture has to be the cheap one.
         """
-        proc = await asyncio.create_subprocess_exec(
-            ADB_PATH,
-            "-s",
-            self.serial,
-            "exec-out",
-            "screencap",
-            *(("-d", self.display_id) if self.display_id else ()),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        try:
-            data, _ = await asyncio.wait_for(proc.communicate(), SCREENCAP_TIMEOUT)
-        except asyncio.TimeoutError as exc:
-            await android_common.kill_and_reap(proc)
-            raise AndroidExcellentThrowError(f"Screen capture timeout on {self.label}") from exc
+        if android_common._reads_as_png(self.serial):
+            # This phone's USB link cannot carry the raw buffer: trying it
+            # first drops the phone off the bus and the PNG after it fails too
+            # (the moto-g left a set reward uncaught, 21 Dec 2026).
+            image = await self.screenshot_png()
+            if image is not None:
+                return image
+        data = b""
+        for attempt in range(1, SCREENCAP_RETRIES + 1):
+            proc = await asyncio.create_subprocess_exec(
+                ADB_PATH,
+                "-s",
+                self.serial,
+                "exec-out",
+                "screencap",
+                *(("-d", self.display_id) if self.display_id else ()),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                data, _ = await asyncio.wait_for(proc.communicate(), SCREENCAP_TIMEOUT)
+                break
+            except asyncio.TimeoutError as exc:
+                await android_common.kill_and_reap(proc)
+                if attempt >= SCREENCAP_RETRIES:
+                    raise AndroidExcellentThrowError(
+                        f"Screen capture timeout on {self.label}"
+                    ) from exc
+                await asyncio.sleep(SCREENCAP_RETRY_DELAY)
         image = decode_raw_framebuffer(data)
         if image is None:
             # The android-three's buffer does not decode as any header this knows, and a
@@ -223,29 +239,21 @@ class AndroidDevice:
         Only used when the raw framebuffer will not decode.  It costs about
         1.0s on the compact Android handset and 4.1s on the android-one against 0.7s and 1.3s raw, so it
         is a fallback and never the first choice.
+
+        The read waits for a phone that has dropped off the bus to come back.
+        A raw read that comes back short takes the phone with it, and the
+        throw could not be aimed at all while the phone was away: the moto-g
+        sat on an open encounter for a whole set on 21 Dec 2026 because the
+        one PNG attempt behind it landed while the phone was gone.
         """
-        proc = await asyncio.create_subprocess_exec(
-            ADB_PATH,
-            "-s",
-            self.serial,
-            "exec-out",
-            "screencap",
-            "-p",
-            *(("-d", self.display_id) if self.display_id else ()),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        try:
-            data, _ = await asyncio.wait_for(proc.communicate(), SCREENCAP_TIMEOUT)
-        except asyncio.TimeoutError:
-            await android_common.kill_and_reap(proc)
+        frame = await android_common.capture_png_frame(
+            self, ADB_PATH, SCREENCAP_TIMEOUT)
+        if frame is None:
             return None
-        if not data:
-            return None
-        try:
-            return Image.open(io.BytesIO(data)).convert("RGB")
-        except OSError:
-            return None
+        width, height, offset, data = frame
+        return Image.frombytes(
+            'RGBA', (width, height), data[offset:offset + width * height * 4]
+        ).convert('RGB')
 
     async def input_swipe(self, x0: int, y0: int, x1: int, y1: int, duration_ms: int) -> None:
         await self.device.shell(f"input swipe {x0} {y0} {x1} {y1} {duration_ms}")
@@ -1044,8 +1052,17 @@ async def swap_to_ball(
         await device.tap(encounter_button(image, device, "switch"))
         await asyncio.sleep(BALL_SHEET_SECONDS)
         sheet, _ts = await capture_frame(device)
-        await device.tap(ball_choice_point(sheet, device, choice_x))
-        await asyncio.sleep(BALL_SHEET_SECONDS)
+        point = await asyncio.to_thread(labelled_ball_point, sheet, choice_x == ULTRA_CHOICE_X)
+        if point is None:
+            # No ball the sheet names that this throw may use.  Leaving the
+            # sheet open turned every "throw" into a scroll of it (moto-g had
+            # no Ultra Balls, 26 Nov), so it is closed over the Pokemon instead.
+            print(f"[{device.label}] No usable ball named on the chooser; closing it")
+            await device.tap([round(sheet.width * 0.50), round(sheet.height * 0.45)])
+            await asyncio.sleep(BALL_SHEET_SECONDS)
+        else:
+            await device.tap(point)
+            await asyncio.sleep(BALL_SHEET_SECONDS)
         image, _ts = await capture_frame(device)
         image.save(artifact_dir / "ball-in-hand.jpg", "JPEG", quality=72)
         if ball_in_hand(image, device.viewport):
@@ -1053,6 +1070,37 @@ async def swap_to_ball(
             return True
         print(f"[{device.label}] Still holding an item after swap {attempt}")
     return False
+
+
+# The ball sits above its own label in the chooser: 0.143 of the width on the
+# moto-g's sheet (label 1443, ball 1340 at 720 wide).
+BALL_ABOVE_LABEL = 0.14
+
+
+def labelled_ball_point(image: Image.Image, want_ultra: bool) -> list[int] | None:
+    """The ball to take from the open chooser, found by the label under it.
+
+    A legendary gets an Ultra Ball when the bag has one and a Great Ball when
+    it does not; anything else gets a Great Ball, or a Poke Ball when no Great
+    Ball is left.  The Master Ball is never chosen.  The chooser lists only
+    the balls the bag holds, so a fixed slot can be empty -- the moto-g had no
+    Ultra Balls and the blind Ultra tap left the sheet open (26 Nov).  None
+    when no wanted label is read.
+    """
+    from . import gbl_vision
+
+    labels: dict[str, Any] = {}
+    for box in gbl_vision.recognize(image):
+        text = gbl_vision.normalize(box.text)
+        for name in ("ultra ball", "great ball", "poke ball"):
+            if text == name and name not in labels:
+                labels[name] = box
+    order = ("ultra ball", "great ball", "poke ball") if want_ultra else ("great ball", "poke ball")
+    for name in order:
+        box = labels.get(name)
+        if box is not None:
+            return [box.center_x, round(box.center_y - image.width * BALL_ABOVE_LABEL)]
+    return None
 
 
 def ball_choice_point(

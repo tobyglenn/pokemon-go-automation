@@ -71,9 +71,9 @@ STATE = config_paths.state_dir() / "special-trade"
 LEGENDARIES = ("zamazenta", "zacian", "necrozma", "mewtwo", "kyurem", "rayquaza")
 # A tagged spare is eligible once no untagged 2-star specimen remains.
 SPARE_TAG = "ToTrade"
-SPARE_FILTER = "&!#KeepOne&!dontrade&!favorite&!costume&!purified&!buddy1-5&!shiny&!lucky&!4*&!shadow&!traded"
-# Never given: tagged (#), dontrade, favorite, costume, purified, buddy, shiny, lucky, perfect, shadow (cannot trade), traded (cannot again).
-GIVE_FILTER = "&!#&!dontrade&!favorite&!costume&!purified&!buddy1-5&!shiny&!lucky&!4*&!shadow&!traded"
+SPARE_FILTER = "&!#KeepOne&!dontrade&!favorite&!costume&!background&!purified&!buddy1-5&!shiny&!lucky&!4*&!shadow&!traded"
+# Never given: tagged (#), dontrade, favorite, costume, special background, purified, buddy, shiny, lucky, perfect, shadow (cannot trade), traded (cannot again).
+GIVE_FILTER = "&!#&!dontrade&!favorite&!costume&!background&!purified&!buddy1-5&!shiny&!lucky&!4*&!shadow&!traded"
 ARMORED_MEWTWO_MOVES: tuple[str, ...] = ("iron tail", "dynamic punch", "rock slide", "earthquake")
 ARMORED_MEWTWO_MAX_CP = 2280
 # Raid legendaries never appraise below 2 stars (IV floor 10/10/10 = 67%);
@@ -83,6 +83,16 @@ PREPARED = "prepared.json"
 # Best friends pay 800 for a shiny or legendary, 40,000 for a new Pokedex
 # entry; anything dearer is a person's call.
 MAX_PRICE = 40_000
+# Peer legendaries move between donors, which trade costumes and backgrounds
+# like any spare (3 Dec); only the receiver keeps those.
+PEER_LEGENDARY_FILTER = "&!98Plus&!#ToPower&!dynamax&!gigantamax&!xxl&!xxs"
+
+
+def donor_term(term: str) -> str:
+    """A give term with the receiver-only costume and background guards taken out."""
+    return re.sub(r"&!(?:costume|background)(?=&|$)", "", term)
+SPARE_LEGENDARY_TIER = "spare-legendary"
+PROTECTED_PEER_SPARES = "peer-legendary-protected.json"
 # A species a partner was found not to hold is not counted again for a week.
 MISSING_DAYS = 7
 TILE_RISE = 0.055   # a picker tile's sprite sits this far (of height) under its CP label
@@ -199,6 +209,10 @@ def done_today(now: datetime | None = None) -> str | None:
     return _load("today.json").get((now or datetime.now()).date().isoformat())
 
 
+def receiver_spent_today() -> bool:
+    return (done_today() or "").startswith("the game says none remain")
+
+
 def mark_done_today(what: str) -> None:
     today = datetime.now().date().isoformat()
     _store("today.json", {today: what})
@@ -221,6 +235,40 @@ def pool_term(species: Sequence[str] | None = None) -> str:
 def spare_term(species: Sequence[str] | None = None) -> str:
     """The receiver's tagged spares: its #ToTrade legendaries, never shiny/lucky/perfect/shadow/traded."""
     return ",".join(species or LEGENDARIES) + f"&#{SPARE_TAG}" + SPARE_FILTER
+
+
+@dataclass
+class LegendaryStock:
+    species: str
+    term: str
+    count: int
+
+
+def peer_spare_floor(account: str, species: str) -> int | None:
+    today = datetime.now().date().isoformat()
+    skipped = _load(PROTECTED_PEER_SPARES).get(today, {}).get(account, {}).get(species)
+    return skipped + 1 if isinstance(skipped, int) else None
+
+
+def protect_peer_spare(account: str, species: str, cp: int) -> None:
+    today = datetime.now().date().isoformat()
+    accounts = _load(PROTECTED_PEER_SPARES).get(today, {})
+    protected = accounts.setdefault(account, {})
+    protected[species] = max(cp, protected.get(species, 0))
+    _store(PROTECTED_PEER_SPARES, {today: accounts})
+
+
+async def prepare_peer_legendaries(phone: Phone, keep: int) -> dict[str, LegendaryStock]:
+    """Find configured legendaries with more eligible copies than their reserves."""
+    for pool in (pool_term, spare_term):
+        base = {name: donor_term(f"legendary&{pool([name])}{PEER_LEGENDARY_FILTER}") for name in LEGENDARIES}
+        queries = [(name, give_term(None, term, floor=peer_spare_floor(phone.name, name)))
+                   for name, term in base.items()]
+        counts = await collect_trades.count_queries_on_phone(phone, queries, log_prefix="legendary spares")
+        stock = {name: LegendaryStock(name, base[name], count) for name, count in counts.items() if count > keep}
+        if stock:
+            return stock
+    raise trade_local.TradeOver(f"{phone.name}: no eligible spare legendary above its {keep}-copy reserve")
 
 
 def give_term(ceiling: int | None, pool: str | None = None, floor: int | None = None) -> str:
@@ -308,10 +356,19 @@ def result_count(image: Image.Image, boxes: Sequence[OCRBox]) -> int | None:
 
 async def _read_special_left(phone: Phone) -> int | None:
     """Read 'N Special Trades remaining', clearing an active picker filter if needed."""
-    image, boxes = await phone.read()
+    image, boxes = await trade_local.reopen_picker(phone, *await phone.read())
     rem = special_left(boxes)
     if rem is not None:
         return rem
+    if collect_trades._active_picker_filter_box(image, boxes) is None:
+        _, image, boxes = await trade_local.settle(
+            phone,
+            lambda i, b: special_left(b) is not None or collect_trades._active_picker_filter_box(i, b) is not None,
+            timeout=3.0,
+        )
+        rem = special_left(boxes)
+        if rem is not None:
+            return rem
     active = collect_trades._active_picker_filter_box(image, boxes)
     if active is None and trade_local.find_box(boxes, "evolutionary line") is not None:
         active = trade_local.picker_field(image, boxes)
@@ -333,12 +390,40 @@ async def _read_special_left(phone: Phone) -> int | None:
     return rem
 
 
+def ender_legendary_term() -> str:
+    """Use appraised spares and keep every protected category out of the picker."""
+    return f"legendary&!98Plus&#{SPARE_TAG}" + SPARE_FILTER
+
+
+async def choose_ender_legendary(phone: Phone, seen_left: list[int]) -> str:
+    remaining = await _read_special_left(phone)
+    if remaining is not None:
+        seen_left.append(remaining)
+    if remaining == 0:
+        raise ReceiverSpent(f"{phone.name}: no special trades remaining today")
+    try:
+        await collect_trades.choose_filtered_tile(phone, ender_legendary_term(), "non-98% spare legendary")
+    except trade_local.TradeOver as exc:
+        raise ReceiverSpent(f"{phone.name}: {exc}") from exc
+    image, boxes = await phone.read()
+    cp_label = next((match[1] for box in boxes
+                     if (match := re.fullmatch(r"cp\s*(\d+)", trade_local.norm(box.text)))), None)
+    if has_dontrade_tag(boxes) or is_armored_mewtwo_detail(int(cp_label) if cp_label else None, boxes):
+        raise trade_local.TradeRefused(f"{phone.name}: protected legendary (saved {phone.save(image, 'protected-spare')})")
+    offer = f"CP {cp_label}" if cp_label is not None else "appraised spare"
+    phone.say(f"giving non-98% spare legendary ({offer})")
+    return offer
+
+
 async def choose_lowest(
     phone: Phone,
     pool: str,
     ceiling: int | None = None,
     *,
     seen_left: list[int] | None = None,
+    strict: bool = False,
+    keep_copies: int | None = None,
+    start_floor: int | None = None,
 ) -> str:
     """Search the picker and open the lowest-CP tile; returns its CP label.
 
@@ -350,57 +435,65 @@ async def choose_lowest(
     if seen_left is not None and rem is not None:
         seen_left.append(rem)
     if rem == 0:
-        raise trade_local.TradeOver("no special trades remaining today")
-    floor: int | None = None
+        raise trade_local.TradeOver(f"{phone.name}: no special trades remaining today")
+    if strict and rem is None:
+        raise StepFailed(f"{phone.name}: could not verify special trades remaining")
+
+    async def search(term, *, allow_empty=True):
+        if strict:
+            await collect_trades._enter_picker_query(phone, term, *await phone.read())
+            image, boxes = await collect_trades._wait_query_grid(phone, term)
+            return True, image, boxes
+        await trade_local.search_picker(phone, term, force=True)
+        return await trade_local.settle(phone, lambda i, b: (
+            bool(cp_labels(i, b)) or (allow_empty and result_count(i, b) == 0) or trade_local.expired(b)), 10)
+    floor = start_floor
     for _attempt in range(4):
         inner_ceiling = ceiling
         tiles = []
         last_lowest: int | None = None
         for _round in range(3):
             term = give_term(inner_ceiling, pool, floor=floor)
-            await trade_local.search_picker(phone, term, force=True)
-            ok, image, boxes = await trade_local.settle(
-                phone,
-                lambda i, b: bool(cp_labels(i, b)) or result_count(i, b) == 0 or trade_local.expired(b),
-                10,
-            )
+            ok, image, boxes = await search(term)
             if trade_local.expired(boxes):
                 ok_btn = trade_local.find_box(boxes, "ok", exact=True)
                 if ok_btn is not None:
                     await phone.tap_box(ok_btn, image)
-                raise StepFailed("the trade expired")
+                raise trade_local.TradeExpired(phone.name)
+            if keep_copies is not None:
+                count = result_count(image, boxes)
+                if count == 0:
+                    _, image, boxes = await trade_local.settle(phone, lambda i, b: (
+                        trade_local.expired(b) or (result_count(i, b) or 0) > 0), 3.5)
+                    await collect_trades._raise_if_expired(phone, image, boxes)
+                    count = result_count(image, boxes)
+                if count is None:
+                    raise StepFailed(f"{phone.name}: could not verify the spare legendary count in the picker")
+                if count <= keep_copies:
+                    raise trade_local.TradeOver(f"{phone.name}: only {count} eligible copies, keeping its {keep_copies}-copy reserve")
+                keep_copies = None  # later queries narrow the same verified offer pool by CP
             tiles = cp_labels(image, boxes)
             if not tiles and result_count(image, boxes) == 0:
                 await asyncio.sleep(2.5)
                 image, boxes = await phone.read()
                 tiles = cp_labels(image, boxes)
             if not tiles and result_count(image, boxes) != 0 and not ok:
-                await trade_local.search_picker(phone, term, force=True)
-                ok, image, boxes = await trade_local.settle(
-                    phone,
-                    lambda i, b: bool(cp_labels(i, b)) or result_count(i, b) == 0 or trade_local.expired(b),
-                    10,
-                )
+                ok, image, boxes = await search(term)
                 if trade_local.expired(boxes):
                     ok_btn = trade_local.find_box(boxes, "ok", exact=True)
                     if ok_btn is not None:
                         await phone.tap_box(ok_btn, image)
-                    raise StepFailed("the trade expired")
+                    raise trade_local.TradeExpired(phone.name)
                 tiles = cp_labels(image, boxes)
             if not tiles:
                 if last_lowest is not None:
                     recovery_term = give_term(last_lowest, pool, floor=floor)
-                    await trade_local.search_picker(phone, recovery_term, force=True)
-                    _, image, boxes = await trade_local.settle(
-                        phone,
-                        lambda i, b: bool(cp_labels(i, b)) or trade_local.expired(b),
-                        10,
-                    )
+                    _, image, boxes = await search(recovery_term, allow_empty=False)
                     if trade_local.expired(boxes):
                         ok_btn = trade_local.find_box(boxes, "ok", exact=True)
                         if ok_btn is not None:
                             await phone.tap_box(ok_btn, image)
-                        raise StepFailed("the trade expired")
+                        raise trade_local.TradeExpired(phone.name)
                     tiles = cp_labels(image, boxes)
                     if tiles:
                         break
@@ -723,11 +816,16 @@ async def trade(
     traded_dexes: set[int] | None = None,
     pool_state: dict[str, bool] | None = None,
     unavailable: list[str] | None = None,
+    phones: tuple[Phone, Phone] | None = None,
+    batch_limit: int | None = None,
+    daily_cap: int = trade_plan.DAILY_TRADES,
 ) -> bool:
     """Trade down `needs` with one partner; False once the receiver can trade no more today."""
     term = pool
     limit = None if getattr(args, "all_today", False) else args.count
-    pair_cm = _open_pair(receiver, partner, args, owners=owners, machines=machines, fleet=fleet)
+    pair_cm = (contextlib.nullcontext(phones) if phones is not None else
+               _open_pair(receiver, partner, args, owners=owners, machines=machines, fleet=fleet))
+    starting_count = args.made
     try:
         a, b = await pair_cm.__aenter__()
     except PartnerUnavailable as exc:
@@ -747,11 +845,29 @@ async def trade(
             if limit is not None and args.made >= limit:
                 go_on = False
                 break
+            if phones is not None:
+                found = await collect_trades.count_queries_on_phone(
+                    b, [(need.name, need.give_term)], log_prefix="shiny offer",
+                )
+                if found[need.name] == 0:
+                    mark_missing(partner.name, need.dex)
+                    continue
+                owned = await collect_trades.count_queries_on_phone(
+                    a, [(need.name, f"{need.dex}&shiny")], log_prefix="receiver shiny",
+                )
+                if owned[need.name] > 0:
+                    if traded_dexes is not None:
+                        traded_dexes.add(need.dex)
+                    print(f"[special] {RECEIVER} already holds shiny {need.name}; skipping", flush=True)
+                    continue
             gave = {"cp": "?"}
             recv_left: list[int] = []
             partner_left: list[int] = []
 
             async def receiver_pick(phone: Phone) -> None:
+                if phones is not None:
+                    gave["cp"] = await choose_ender_legendary(phone, recv_left)
+                    return
                 if not (pool_state and pool_state.get("empty") and SPARE_TAG):
                     try:
                         gave["cp"] = await choose_lowest(phone, pool, seen_left=recv_left)
@@ -774,13 +890,17 @@ async def trade(
                     partner_left.append(rem)
                 if rem == 0:
                     raise PartnerSpent(f"{phone.name} has no special trades remaining today")
-                await trade_local.choose(phone, need.give_term, need.name)
+                if phones is not None:
+                    await collect_trades.choose_filtered_tile(phone, need.give_term, need.name)
+                else:
+                    await trade_local.choose(phone, need.give_term, need.name)
 
             print(f"[special] {partner.name} gives a shiny {need.name} (#{need.dex}); "
-                  f"{RECEIVER} gives a {GIVE_STARS} spare legendary from its prepared pool", flush=True)
+                  f"{RECEIVER} gives a {'non-98%' if phones is not None else GIVE_STARS} spare legendary", flush=True)
             try:
                 def confirmed(receipts):
-                    offered = {a.name: f"{GIVE_STARS} legendary ({gave['cp']})", b.name: need.name}
+                    quality = "non-98%" if phones is not None else GIVE_STARS
+                    offered = {a.name: f"{quality} legendary ({gave['cp']})", b.name: need.name}
                     starter_trade.record_trade((a.name, b.name), offered, "shiny-gap", "special",
                                                offered_dex={b.name: need.dex}, receipts=receipts)
 
@@ -788,7 +908,8 @@ async def trade(
                     a, b, names, {a.name: term, b.name: need.give_term}, {a.name: "", b.name: need.name},
                     max_special_price=args.max_stardust,
                     choosers={a.name: receiver_pick, b.name: partner_pick},
-                    allow_max_move_reset={partner.name}, on_confirmed=confirmed, daily_cap=trade_plan.DAILY_TRADES)
+                    allow_max_move_reset={partner.name}, on_confirmed=confirmed, daily_cap=daily_cap,
+                    allow_cosmetic_warning={partner.name})
             except PartnerSpent as exc:
                 report.lines.append(f"{need.name}: {exc}")
                 break                  # another partner may still trade
@@ -848,12 +969,16 @@ async def trade(
             save_prepared(after_trade(prepared, partner.name, need.dex))
             removed = remove_need(args.report, need.dex)
             line = f"traded: {RECEIVER} got a shiny {need.name} (#{need.dex}) from {partner.name} " \
-                   f"for its {GIVE_STARS} {gave['cp']} legendary" + ("" if removed else " (row already gone from the report)")
+                   f"for its {'non-98%' if phones is not None else GIVE_STARS} {gave['cp']} legendary" + ("" if removed else " (row already gone from the report)")
             print(f"[special] {line}", flush=True)
             report.lines.append(line)
-            if (recv_left and recv_left[-1] <= 1) or (limit is not None and args.made >= limit):
-                mark_done_today(f"{need.name} #{need.dex} from {partner.name} for its {gave['cp']} legendary")
+            spent = bool(recv_left and recv_left[-1] == 1)
+            if spent or (limit is not None and args.made >= limit):
+                result = f"{need.name} #{need.dex} from {partner.name} for its {gave['cp']} legendary"
+                mark_done_today(f"the game says none remain (after {result})" if spent else result)
                 go_on = False
+                break
+            if batch_limit is not None and args.made - starting_count >= batch_limit:
                 break
         for phone in (a, b):
             with contextlib.suppress(Exception):

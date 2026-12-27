@@ -4,6 +4,8 @@ import sys
 from sources import fleet_entrypoint, pokemon_fleet
 
 def main(arguments=None):
+    # Trade only swaps Pokemon between the configured accounts; it does not
+    # reconnect the Go Plus or run any starter step first (user, 13 Dec).
     return fleet_entrypoint.run_operation('trade', 'trade.py', arguments)
 
 if __name__ == "__main__":

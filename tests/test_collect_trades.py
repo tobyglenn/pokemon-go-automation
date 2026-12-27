@@ -273,6 +273,49 @@ class CollectTradesPlannerTests(unittest.TestCase):
 
 
 class PickerSearchAndLiveFlowTests(unittest.TestCase):
+    def test_lobby_with_a_previous_offer_stops_before_picking(self):
+        image = Image.new("RGB", (720, 1600))
+        offer = [_box("CONFIRM", 310, 835), _box("100", 380, 835)]
+        phone = SimpleNamespace(name="donor", tap_box=mock.AsyncMock(), save=mock.Mock(return_value="stale.png"))
+        async def settle(_phone, ready, seconds):
+            self.assertTrue(ready(image, offer))
+            return True, image, offer
+        with mock.patch.object(trade_local, "settle", side_effect=settle), \
+             self.assertRaisesRegex(starter.StepFailed, "existing offer"):
+            asyncio.run(trade_local.start_local(phone, profile=(image, [_box("LOCAL", 300, 600)])))
+        self.assertEqual(phone.tap_box.await_args.args[0].text, "LOCAL")
+        phone.tap_box.assert_awaited_once()
+
+    def test_waiting_board_retries_only_while_waiting_for_the_partner(self):
+        image = Image.new("RGB", (1080, 2412))
+        board = [_box("Waiting for Example to select their Pokémon...", 180, 400)]
+        grid = [_box("POKÉMON", 440, 112), _box("(5)", 490, 190)]
+        phone = SimpleNamespace(name="android", tap=mock.AsyncMock())
+        with mock.patch.object(trade_local, "settle", new=mock.AsyncMock(
+                side_effect=[(False, image, board), (True, image, grid)])):
+            self.assertEqual(asyncio.run(trade_local.reopen_picker(phone, image, board)), (image, grid))
+        self.assertEqual(phone.tap.await_count, 2)
+        phone.tap.reset_mock()
+        with mock.patch.object(trade_local, "settle", return_value=(False, image, [])), \
+             self.assertRaises(starter.StepFailed):
+            asyncio.run(trade_local.reopen_picker(phone, image, board))
+        phone.tap.assert_awaited_once()
+
+    def test_one_matching_friend_below_the_viewport_is_revealed_before_retyping(self):
+        image = Image.new("RGB", (720, 1600))
+        blank = [_box("FRIENDS", 300, 66), _box("(1)", 305, 113),
+                 _box("example", 60, 425)]
+        visible = [*blank, _box("ExampleTrainer", 205, 620)]
+        profile = [_box("ExampleTrainer", 180, 280), _box("LOCAL", 310, 990)]
+        phone = SimpleNamespace(read=mock.AsyncMock(return_value=(image, blank)),
+                                swipe=mock.AsyncMock(), tap=mock.AsyncMock())
+        with mock.patch.object(trade_local, "type_text", side_effect=AssertionError), \
+             mock.patch.object(trade_local, "settle", new=mock.AsyncMock(
+                 side_effect=[(True, image, visible), (True, image, profile)])):
+            self.assertEqual(asyncio.run(trade_local.open_partner(phone, "ExampleTrainer")), (image, profile))
+        phone.swipe.assert_awaited_once()
+        phone.tap.assert_awaited_once()
+
     def setUp(self):
         # These regressions exercise the legacy executor with scripted picker
         # counts. Real reserve decisions are covered by test_collector_day.
@@ -489,12 +532,13 @@ class PickerSearchAndLiveFlowTests(unittest.TestCase):
         # 3) Friends list after tapping teal X -> now shows "SEARCH"
         # 4) After search: OCR search box has concatenated/I-slip text at y=311 (0.233h); actual friend row at y=470
         # 5) After tapping friend row avatar -> partner profile with LOCAL TRADE
-        initial_boxes = [_box("ME", 120, 80)]
+        initial_boxes = [_box("ME", 120, 80), _box("FRIENDS", 320, 80),
+                         _box("OwnTrainer", 65, 235), _box("& Buddy", 65, 270)]
         stale_friends = [_box("ME", 120, 80), _box("FRIENDS", 320, 80), _box("alphatrainold", 180, 300)]
         clean_friends = [_box("ME", 120, 80), _box("FRIENDS", 320, 80), _box("SEARCH", 180, 300)]
         after_search = [
             _box("FRIENDS", 320, 80),
-            _box("alphatraalphatrain", 200, 300),  # search bar (~0.225h): must NOT be tapped as row!
+            _box("alphatraalphatrain", 180, 300),  # search bar (~0.225h): must NOT be tapped as row!
             _box("AlphaTra|n", 260, 460),          # real friend row below search floor (with l->I OCR slip)
         ]
         profile_boxes = [_box("AlphaTrain", 260, 180), _box("LOCAL", 300, 900)]
@@ -528,7 +572,7 @@ class PickerSearchAndLiveFlowTests(unittest.TestCase):
             tap=fake_tap,
             tap_box=fake_tap_box,
         )
-        with mock.patch.object(trade_local, "walk_to_friends", new_callable=mock.AsyncMock), \
+        with mock.patch.object(trade_local, "walk_to_friends", new_callable=mock.AsyncMock) as walk, \
                 mock.patch.object(trade_local, "clear_field", new_callable=mock.AsyncMock) as clear_field_mock, \
                 mock.patch.object(trade_local, "_clear_ios_native_text", new_callable=mock.AsyncMock) as native_clear_mock, \
                 mock.patch.object(trade_local, "type_text", new_callable=mock.AsyncMock) as type_mock, \
@@ -537,12 +581,159 @@ class PickerSearchAndLiveFlowTests(unittest.TestCase):
             asyncio.run(trade_local.open_partner(phone, "AlphaTrain"))
 
         clear_field_mock.assert_not_awaited()
+        walk.assert_awaited_once_with(phone)
         native_clear_mock.assert_awaited()
         type_mock.assert_awaited_once()
         # First tap cleared stale friends search box at FRIENDS_SEARCH_CLEAR_X (~652),
         # and the avatar tap targeted row y=460 (> 460), NEVER y=300!
         self.assertEqual(tapped[0][0], int(750 * trade_local.FRIENDS_SEARCH_CLEAR_X))
         self.assertGreater(tapped[-1][1], 460)
+
+    def test_open_partner_android_clears_concatenated_search_before_retry(self) -> None:
+        img = Image.new("RGB", (1316, 2560))
+        friends = _box("FRIENDS", 650, 160)
+        empty = [friends, _box("SEARCH", 150, 550)]
+        stale = [friends, _box("alphatraalphatralph", 155, 550)]
+        row = [friends, _box("alphatrain", 155, 550), _box("AlphaTrain", 400, 800)]
+        profile = [_box("AlphaTrain", 310, 280), _box("LOCAL", 410, 1650)]
+        phone = SimpleNamespace(
+            ios=False,
+            read=mock.AsyncMock(side_effect=[(img, []), (img, empty), (img, empty)]),
+            tap=mock.AsyncMock(),
+            tap_box=mock.AsyncMock(),
+            save=lambda _image, label: f"/tmp/{label}.png",
+            say=lambda _message: None,
+        )
+        with (
+            mock.patch.object(trade_local, "walk_to_friends", new_callable=mock.AsyncMock),
+            mock.patch.object(trade_local, "leave_previous_trade", new_callable=mock.AsyncMock),
+            mock.patch.object(trade_local, "clear_field", new_callable=mock.AsyncMock) as delete,
+            mock.patch.object(trade_local, "type_text", new_callable=mock.AsyncMock) as typing,
+            mock.patch.object(trade_local, "submit", new_callable=mock.AsyncMock),
+            mock.patch.object(trade_local.asyncio, "sleep", new_callable=mock.AsyncMock),
+            mock.patch.object(trade_local, "settle", side_effect=[
+                (False, img, stale), (True, img, row), (True, img, profile),
+            ]),
+        ):
+            _, boxes = asyncio.run(trade_local.open_partner(phone, "AlphaTrain"))
+
+        self.assertEqual(boxes, profile)
+        delete.assert_not_awaited()
+        self.assertEqual(typing.await_args_list, [mock.call(phone, "alphatr"), mock.call(phone, "alphatrain")])
+        self.assertEqual(phone.tap.await_args_list[0].args[0][0], int(img.width * trade_local.FRIENDS_SEARCH_CLEAR_X))
+
+    def test_friend_request_banner_cannot_make_the_search_box_a_partner_row(self):
+        image = Image.new("RGB", (1080, 2412))
+        controls = [
+            _box("FRIENDS", 450, 120),
+            _box("One person sent you a Friend Request.", 270, 360),
+            _box("alphatr", 88, 670),
+        ]
+        name = _box("AlphaTrain 2+ days ago", 312, 920)
+        duplicate = _box("AlphaTra|n", 312, 1190)
+        other = _box("AlphaTrainTwo", 312, 1070)
+        gift = _box("AlphaTrain sent", 466, 1000)
+        self.assertIsNone(trade_local._partner_row(image, controls, "AlphaTrain"))
+        self.assertIs(trade_local._partner_row(image, controls + [other, name, gift], "AlphaTrain"), name)
+        self.assertIsNone(trade_local._partner_row(image, controls + [name, duplicate], "AlphaTrain"))
+
+    def test_profile_me_tab_with_a_stale_search_count_is_not_the_friends_list(self):
+        # The SE's 2 Dec ME tab: FRIENDS header plus "(1)" left from an earlier search.
+        image = Image.new("RGB", (750, 1334))
+        me_tab = [_box("ME", 120, 80), _box("FRIENDS", 330, 80), _box("(1)", 355, 125, width=40),
+                  _box("SOCIAL", 560, 80), _box("DemoTrainerA", 50, 230), _box("67", 50, 880),
+                  _box("LEVEL", 50, 925), _box("2,458,137 / 6,250,000", 370, 925, width=280),
+                  _box("SCRAPROOK", 245, 1310)]
+        self.assertTrue(trade_local._on_me_tab(image, me_tab))
+        self.assertFalse(trade_local._on_friends_tab(image, me_tab))
+        self.assertIsNone(trade_local._friends_result_count(image, me_tab))
+        self.assertFalse(trade_local._searchable_friends_list(image, me_tab))
+        friends = [_box("FRIENDS", 330, 80), _box("(1)", 355, 125, width=40),
+                   _box("ADD FRIEND", 185, 285), _box("SEARCH", 395, 285)]
+        self.assertTrue(trade_local._on_friends_tab(image, friends))
+
+    def test_visible_full_handle_can_be_split_and_merged_with_its_activity_status(self):
+        image = Image.new("RGB", (720, 1600))
+        controls = [_box("FRIENDS", 295, 65), _box("(18)", 342, 110, width=45),
+                    _box("SEARCH", 62, 285)]
+        name = _box("Alpha Train? •2+ days ago", 207, 449)
+        self.assertIs(trade_local._partner_row(image, [*controls, name], "AlphaTrain"), name)
+        toolbar = [controls[0], _box("630", 342, 110, width=45),
+                   _box("ADD FRIEND", 185, 285), _box("SEARCH", 395, 285)]
+        self.assertIs(trade_local._partner_row(image, [*toolbar, name], "AlphaTrain"), name)
+        for wrong in ("Alpha TrainExtra? •2+ days ago", "AlphaTrain sent you a Gift!"):
+            self.assertIsNone(trade_local._partner_row(image, [*controls, _box(wrong, 207, 449)], "AlphaTrain"))
+
+    def test_consecutive_storage_queries_start_on_the_visible_filtered_grid(self):
+        image = Image.new("RGB", (720, 1600))
+        boxes = [_box("TAGS", 30, 65), _box("POKÉMON", 300, 65), _box("EGGS", 550, 65),
+                 _box("(7)", 330, 120), _box("!favorite&25", 85, 260)]
+        phone = SimpleNamespace(name="receiver", read=mock.AsyncMock(return_value=(image, boxes)))
+        for overlay in ([], [_box("Select All", 500, 185)]):
+            phone.read.return_value = (image, boxes + overlay)
+            with mock.patch.object(starter, "open_storage", return_value=(image, boxes)) as open_storage, \
+                 mock.patch.object(collect_trades, "_use_query", return_value=False) as apply, \
+                 mock.patch.object(collect_trades, "_wait_query_grid", return_value=(image, boxes)), \
+                 mock.patch.object(collect_trades, "remember_query"):
+                asyncio.run(collect_trades.prepare_saved_query(phone, "!favorite&26"))
+                self.assertEqual(open_storage.await_count, bool(overlay))
+                apply.assert_awaited_once_with(phone, "!favorite&26", image, boxes)
+
+    def test_android_can_advance_past_a_verified_empty_offer_with_drawer_open(self):
+        image = Image.new("RGB", (720, 1600))
+        term = "!favorite&25"
+        boxes = [_box("(0)", 320, 100), _box(term, 120, 242), _box("See More", 585, 313)]
+        phone = SimpleNamespace(ios=False, name="phone")
+
+        async def settle(_phone, ready, _timeout):
+            self.assertFalse(ready(image, boxes))
+            self.assertTrue(ready(image, boxes))
+            return True, image, boxes
+
+        with mock.patch.object(collect_trades, "time", SimpleNamespace(monotonic=mock.Mock(side_effect=[0, 2]))), \
+             mock.patch.object(trade_local, "settle", side_effect=settle):
+            with self.assertRaisesRegex(trade_local.TradeOver, "phone: no Valuable left"):
+                asyncio.run(collect_trades._wait_query_grid(phone, term, empty_offer="Valuable"))
+
+    def test_grid_verification_can_reread_a_misread_filter_pill(self):
+        image = Image.new("RGB", (720, 1600))
+        term = "1-999&!#Reserve&!shiny"
+        wrong = _box("1-999&#Reserve&!shiny", 126, 242, 330)
+        exact = _box(term, 126, 242, 330)
+        boxes = [_box("(32)", 320, 100), wrong]
+        phone = SimpleNamespace(ios=False)
+        with mock.patch.object(trade_local, "settle", return_value=(False, image, boxes)), \
+             mock.patch.object(starter.gbl_vision, "recognize", return_value=[exact]) as recognize:
+            result = asyncio.run(collect_trades._wait_query_grid(phone, term))
+        self.assertEqual(result, (image, boxes + [exact]))
+        recognize.assert_called_once()
+
+    def test_open_partner_reuses_verified_row_on_the_current_friends_tab(self):
+        image = Image.new("RGB", (1080, 2412))
+        friends = [_box("FRIENDS", 450, 120), _box("alphatr", 88, 670),
+                   _box("AlphaTrain", 312, 920)]
+        profile = [_box("AlphaTrain", 110, 160), _box("LOCAL", 350, 1650)]
+        phone = SimpleNamespace(read=mock.AsyncMock(return_value=(image, friends)), tap=mock.AsyncMock())
+        with mock.patch.object(trade_local, "walk_to_friends", side_effect=AssertionError), \
+             mock.patch.object(trade_local, "type_text", side_effect=AssertionError), \
+             mock.patch.object(trade_local, "settle", return_value=(True, image, profile)):
+            self.assertEqual(asyncio.run(trade_local.open_partner(phone, "AlphaTrain")), (image, profile))
+        phone.tap.assert_awaited_once()
+
+    def test_picker_reuses_the_lobby_frame_only_once(self):
+        image = Image.new("RGB", (720, 1600))
+        boxes = [_box("POKÉMON", 298, 60)]
+        fresh = (image, boxes)
+        phone = SimpleNamespace(_last_picker_frame=(*fresh, 100), read=mock.AsyncMock(return_value=fresh))
+
+        async def read_twice():
+            self.assertEqual(await trade_local.read_picker(phone), fresh)
+            phone.read.assert_not_awaited()
+            self.assertEqual(await trade_local.read_picker(phone), fresh)
+            phone.read.assert_awaited_once()
+
+        with mock.patch.object(trade_local, "time", SimpleNamespace(monotonic=lambda: 102)):
+            asyncio.run(read_twice())
 
     def test_cancel_ios_taps_search_cancel_instead_of_hide_keyboard_and_does_not_spin(self) -> None:
         img = Image.new("RGB", (750, 1334), (255, 255, 255))
@@ -807,6 +998,23 @@ class PickerSearchAndLiveFlowTests(unittest.TestCase):
         self.assertNotIsInstance(failure.exception, trade_local.TradeOver)
         phone.tap.assert_not_awaited()
 
+    def test_retained_picker_rechecks_live_reserve_before_selecting(self):
+        image = Image.new("RGB", (720, 1600))
+        term = "!favorite&!4*&25"
+        def grid(count):
+            return [_box("POKÉMON", 300, 70), _box(f"({count})", 305, 126),
+                    _box("!favorite&!4...", 80, 244), _box("CP 412", 100, 520)]
+        phone = SimpleNamespace(name="android", ios=False, tap_box=mock.AsyncMock(), tap=mock.AsyncMock())
+        with mock.patch.object(collect_trades, "has_recent_query", return_value=True), \
+             mock.patch.object(collect_trades, "_type_focused_query", new=mock.AsyncMock(
+                 return_value=(image, grid(2)))) as prove, \
+             mock.patch.object(collect_trades, "_enter_picker_query", side_effect=AssertionError):
+            with self.assertRaises(collect_trades.ReserveHeld):
+                asyncio.run(collect_trades.choose_filtered_tile(phone, term, "return", keep_copies=2,
+                                                                 initial_frame=(image, grid(3))))
+        prove.assert_awaited_once_with(phone, term, retained_count=3)
+        phone.tap.assert_not_awaited()
+
     def test_choose_filtered_tile_raises_step_failed_not_trade_over_when_trade_expired(self) -> None:
         img = Image.new("RGB", (720, 1600), (240, 250, 240))
         term = "!98Plus&!dontrade&age0-30"
@@ -946,3 +1154,90 @@ class PickerSearchAndLiveFlowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BattlePickerRefillTests(unittest.TestCase):
+    """26 Nov: the SE battle picker kept 'Kingambit&buddy3' for every later search."""
+
+    def test_a_filled_field_low_on_the_se_is_cleared_and_retyped(self) -> None:
+        img = Image.new("RGB", (750, 1334), (240, 250, 240))
+        # The SE's battle-party picker: sprite row at y~290, field at y~405 (0.30h).
+        filled = [
+            _box("POKEMON", 470, 80), _box("(0)", 505, 120),
+            _box("Kingambit&buddy3", 190, 387, 260, 36),
+            _box("SHOW EVOLUTIONARY LINE", 225, 480, 380, 36),
+            _box("CANCEL", 140, 1205), _box("DONE", 500, 1205),
+        ]
+        cleared = [b for b in filled if "&" not in b.text] + [_box("Search", 190, 387, 120, 36)]
+        reads = iter([(img, filled), (img, cleared)])
+        tapped: list[list[int]] = []
+
+        async def fake_read():
+            return next(reads, (img, cleared))
+
+        async def fake_tap(point, _img=None):
+            tapped.append(list(point))
+
+        async def fake_tap_box(b, _img=None):
+            tapped.append([b.center_x, b.center_y])
+
+        phone = SimpleNamespace(
+            name="iphone-second", ios=True, target=SimpleNamespace(device=SimpleNamespace()),
+            save=lambda _i, label: f"/tmp/{label}.png", say=lambda _msg: None,
+            read=fake_read, tap=fake_tap, tap_box=fake_tap_box,
+        )
+        with mock.patch.object(trade_local, "_clear_ios_native_text", new_callable=mock.AsyncMock), \
+                mock.patch.object(trade_local, "type_text", new_callable=mock.AsyncMock) as type_mock, \
+                mock.patch.object(trade_local, "submit", new_callable=mock.AsyncMock), \
+                mock.patch.object(trade_local.asyncio, "sleep", new_callable=mock.AsyncMock):
+            asyncio.run(trade_local.search_picker(phone, "Kingambit&buddy1-5", force=True))
+
+        field_y = 387 + 18
+        # The (x) clear and the field tap both land on the field's row, not the sprite row.
+        self.assertEqual(tapped[0], [int(750 * trade_local.PICKER_CLEAR_X), field_y])
+        self.assertEqual(tapped[1][1], field_y)
+        type_mock.assert_awaited_once_with(phone, "Kingambit&buddy1-5")
+
+
+class AppliedSearchReuseTests(unittest.TestCase):
+    """3 Dec: ph-1 re-opened its own unchanged search before every trade."""
+
+    TERM = "!98plus&!dontrade&!favorite&!shiny&!4*&!lucky&!#&TradeReturnsList"
+
+    def frame(self, pill):
+        from PIL import Image
+        from sources import clear_pokemon
+        image = Image.new("RGB", (1080, 2400))
+        boxes = [clear_pokemon.OCRBox(pill, 1.0, 200, int(.14 * 2400), 700, 50)]
+        return image, boxes
+
+    def phone(self, applied=None):
+        phone = SimpleNamespace(name="ph-1", ios=False)
+        phone._applied_picker_term = applied
+        return phone
+
+    def test_a_search_this_phone_applied_is_reused_without_retyping(self):
+        image, boxes = self.frame("!98plus&!dontrade&!favorite&!shin")
+        with mock.patch.object(collect_trades.clear_pokemon, "safe_grid_tiles", return_value=[object()]):
+            self.assertTrue(collect_trades._still_applied(self.phone(self.TERM), image, boxes, self.TERM, 40, 1))
+            # Never reused: another term last, nothing remembered, or stock at the reserve.
+            self.assertFalse(collect_trades._still_applied(self.phone("other"), image, boxes, self.TERM, 40, 1))
+            self.assertFalse(collect_trades._still_applied(self.phone(None), image, boxes, self.TERM, 40, 1))
+            self.assertFalse(collect_trades._still_applied(self.phone(self.TERM), image, boxes, self.TERM, 1, 1))
+        # ph-1's real pill read, with OCR noise, still matches its own term.
+        term = "!98plus&!dontrade&!xs&!xl&!xxs&!xxl&!favorite&TradeReturns"
+        image, boxes = self.frame("• !98plus&!dontrade&!xs&!x|&!xxs&!")
+        self.assertTrue(collect_trades._retained_pill_matches(image, boxes, term))
+        # A pill that is not the start of the term is never trusted.
+        image, boxes = self.frame("!98plus&!dontrade&legendary")
+        with mock.patch.object(collect_trades.clear_pokemon, "safe_grid_tiles", return_value=[object()]):
+            self.assertFalse(collect_trades._still_applied(self.phone(self.TERM), image, boxes, self.TERM, 40, 1))
+
+    def test_any_typing_forgets_the_applied_search(self):
+        from sources import trade_local
+        phone = self.phone(self.TERM)
+        trade_local.forget_applied_search(phone)
+        self.assertIsNone(phone._applied_picker_term)
+        phone._applied_picker_term = self.TERM
+        collect_trades._forget_applied_search(phone)
+        self.assertIsNone(phone._applied_picker_term)

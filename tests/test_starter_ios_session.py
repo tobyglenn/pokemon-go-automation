@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from tests import support as _support
-from sources import gbl_ios, gift_ios, pokemon_fleet, starter_ios_session as shared
+from sources import gbl_ios, gift_ios, pokemon_fleet, starter, starter_ios_session as shared
 
 
 @unittest.skipUnless(importlib.util.find_spec("appium"), "iOS client is optional")
@@ -104,6 +104,30 @@ with pokemon_fleet.acquire_device_locks([spec]):
         self.assertEqual(self.deletes, ["1"])
         with pokemon_fleet.acquire_device_locks([self.spec]):
             self.assertIsNone(shared.directory(self.spec.identifier))
+
+    def test_go_plus_worker_borrows_the_enclosing_session(self):
+        self.spec.enabled = True
+        args = starter.parse_args(["--only", "goplus", "--no-sleep"])
+
+        async def run_steps(specs, args, sleep_after, reservations, **_late):
+            self.assertEqual(specs, [self.spec])
+            self.assertFalse(sleep_after)
+            self.assertEqual(reservations, {})
+            with pokemon_fleet.acquire_device_locks([self.spec]):
+                shared.connect(self.spec.identifier, self.url, self.create).quit()
+            return 0
+
+        with (
+            shared.reserve(self.spec),
+            patch.object(pokemon_fleet, "load_fleet", return_value=SimpleNamespace(devices={"test": self.spec})),
+            patch.object(pokemon_fleet, "ios_connected_udids", return_value={self.spec.identifier}),
+            patch.object(starter.screen_router, "attached_androids", AsyncMock(return_value={})),
+            patch.object(starter, "run_steps", AsyncMock(side_effect=run_steps)),
+            patch.object(starter, "GOPLUS_IOS_WAIT", float("inf")),
+        ):
+            self.assertEqual(asyncio.run(starter.run(args, local_only=True)), 0)
+            self.assertEqual((self.posts, self.deletes), (["1"], []))
+        self.assertEqual(self.deletes, ["1"])
 
     def test_worker_failures_leave_the_reserved_runner_available(self):
         device = SimpleNamespace(screenshot=AsyncMock(return_value=None), quit=AsyncMock())

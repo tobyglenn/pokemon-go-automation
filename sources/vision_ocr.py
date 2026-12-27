@@ -139,6 +139,9 @@ def ensure_helper(force: bool = False) -> Path:
     Compilation is keyed on the source text so an edit rebuilds automatically
     and an unchanged source costs nothing after the first run.
     """
+    bundled = config_paths.bundled_helper("vision-ocr")
+    if not force and bundled is not None:
+        return bundled
     target = helper_path()
     stamp = target.with_suffix(".stamp")
     # Not hash(): that is salted per process, so the stamp would never match

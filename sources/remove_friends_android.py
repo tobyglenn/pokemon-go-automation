@@ -634,7 +634,7 @@ async def run_all(args: argparse.Namespace) -> int:
 
 def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--devices", action="append", help="only these Android serials or fleet device names")
+    parser.add_argument("--devices", action="extend", nargs="+", help="only these Android serials or fleet device names")
     parser.add_argument(
         "--hearts", type=int, default=DEFAULT_HEARTS, choices=range(0, MAX_HEARTS + 1),
         help="remove friends with at most this many hearts (default 0)",
@@ -648,6 +648,10 @@ def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--artifacts", type=Path, default=ARTIFACT_ROOT, help="where the removed-names record goes")
     parser.add_argument("--allow-empty", action="store_true", help="exit 0 when no Android phone is attached")
     args = parser.parse_args(arguments)
+    if args.devices and any(not name.strip() for name in args.devices):
+        parser.error("--devices cannot contain blank names")
+    if args.devices and "all" in args.devices and len(args.devices) != 1:
+        parser.error("use --devices all by itself or specify individual devices")
     if args.limit < 1:
         parser.error("--limit must be at least 1")
     if args.scrolls < 0:

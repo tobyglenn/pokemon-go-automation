@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import re
 import struct
+import time
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterable
 
@@ -120,6 +121,257 @@ async def capture_screen(
     except OSError:
         return None
     return data
+
+
+async def capture_screen_png(
+    device: Any,
+    adb_binary: str,
+    timeout: float,
+    on_timeout: Callable[[], None] | None = None,
+) -> bytes | None:
+    """The raw stdout of `adb exec-out screencap -p`, or None.
+
+    The PNG of the same screen is about a tenth of the bytes the raw
+    framebuffer takes, which is the whole point: see `capture_frame`.
+    """
+    args = [adb_binary, '-s', device.serial, 'exec-out', 'screencap', '-p']
+    display_id = getattr(device, 'display_id', None)
+    if display_id:
+        args += ['-d', display_id]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+    try:
+        data, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        if on_timeout is not None:
+            on_timeout()
+        await kill_and_reap(proc)
+        return None
+    except OSError:
+        return None
+    return data
+
+
+# The PNG signature, so a PNG cut off mid-transfer is told apart from a frame
+# that simply did not arrive.
+PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
+
+
+def parse_png_framebuffer(data: bytes) -> Frame | None:
+    """A PNG screen as (width, height, pixel_offset, data), or None.
+
+    The frame this returns is the same shape the raw framebuffer parser
+    returns -- RGBA bytes with a zero offset -- so everything downstream that
+    reads pixels, offsets or bands works on either without knowing which
+    capture produced it.
+    """
+    if not data.startswith(PNG_MAGIC):
+        return None
+    try:
+        from PIL import Image
+        import io
+
+        image = Image.open(io.BytesIO(data))
+        image.load()
+    except Exception:
+        return None
+    if image.mode != 'RGBA':
+        image = image.convert('RGBA')
+    return image.width, image.height, 0, image.tobytes()
+
+
+# Phones whose raw framebuffer does not survive the wire.  Kept per serial so
+# one phone's sick link never slows another phone down.
+_COMPRESSED_SCREENS: set[str] = set()
+
+# A phone that has dropped off the bus needs a moment to come back, and the
+# PNG read is retried while it does.  Both are bounded, so a phone that is
+# gone for good does not spin.
+PNG_ATTEMPTS = 3
+PNG_RETRY_SECONDS = 1.0
+
+# How long a phone keeps reading as PNG after its raw framebuffer failed.  The
+# mark is a file, because every leg of a GBL day is a new process: a leg that
+# starts with a raw read is a leg that takes the phone off the bus again, and
+# the moto-g's day on 21 Dec 2026 ended that way -- one leg's raw read took
+# the phone off the bus, the leg was ended by the watchdog, and the day was
+# called over with the allowance unplayed.
+PNG_MODE_DAYS = 7.0
+
+
+def png_screen_dir() -> Path:
+    """Where the per-phone PNG markers live."""
+    return config_paths.state_dir() / 'screens'
+
+
+def _png_marker(serial: str) -> Path:
+    return png_screen_dir() / f"png-{serial}.txt"
+
+
+def _reads_as_png(serial: str) -> bool:
+    """Whether this phone's screens are read as PNGs."""
+    if not serial:
+        return False
+    if serial in _COMPRESSED_SCREENS:
+        return True
+    marker = _png_marker(serial)
+    try:
+        age = (time.time() - marker.stat().st_mtime) / 86400.0
+    except OSError:
+        return False
+    if age > PNG_MODE_DAYS:
+        # The cable may have been changed; the raw read gets another try.
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _remember_png(serial: str) -> None:
+    """Keep this phone's screens as PNGs, for the legs that come next."""
+    if not serial:
+        return
+    _COMPRESSED_SCREENS.add(serial)
+    try:
+        png_screen_dir().mkdir(parents=True, exist_ok=True)
+        _png_marker(serial).write_text(
+            "the raw framebuffer does not survive this phone's USB link\n")
+    except OSError:
+        pass
+
+
+def _forget_png(serial: str) -> None:
+    _COMPRESSED_SCREENS.discard(serial)
+    try:
+        _png_marker(serial).unlink()
+    except OSError:
+        pass
+
+
+def compressed_screens() -> frozenset[str]:
+    """The phones currently read as PNG rather than as a raw framebuffer."""
+    found = set(_COMPRESSED_SCREENS)
+    try:
+        for marker in png_screen_dir().glob("png-*.txt"):
+            found.add(marker.stem.removeprefix("png-"))
+    except OSError:
+        pass
+    return frozenset(found)
+
+
+async def capture_frame(
+    device: Any,
+    adb_binary: str,
+    timeout: float,
+    on_timeout: Callable[[], None] | None = None,
+    *,
+    on_fallback: Callable[[], None] | None = None,
+    recovery_seconds: float = 20.0,
+) -> Frame | None:
+    """One screen frame, from whichever transfer this phone's link can carry.
+
+    The raw framebuffer is the fast path and what a healthy link wants.  It is
+    also four and a half megabytes for a 720x1600 phone, and a marginal USB
+    link cannot carry that: the transfer comes back short, the phone drops out
+    of `adb devices`, and the next read fails too.  A phone in that state
+    takes the same screen as a PNG instead -- about half a megabyte, which
+    fits -- and keeps taking it for the rest of the run, because every failed
+    raw read costs the phone another spell off the bus.  The mark is kept
+    between runs as well, because every leg of a GBL day is a new process.
+
+    The PNG path waits for a phone that has dropped off the bus to come back
+    rather than failing on the first read: a truncated transfer leaves it
+    gone for seconds, and a leg that gives up then has played nothing.
+
+    `on_fallback` is called the first time a phone has to be read as a PNG,
+    so a worker can say so in its log.
+    """
+    serial = str(getattr(device, 'serial', '') or '')
+    if _reads_as_png(serial):
+        frame = await capture_png_frame(
+            device, adb_binary, timeout, recovery_seconds)
+        if frame is not None:
+            return frame
+        # The compressed read failed, so the link may have recovered enough
+        # for the raw one again.
+        frame, _ = await _capture_raw_frame(device, adb_binary, timeout, on_timeout)
+        if frame is not None:
+            _forget_png(serial)
+        return frame
+    frame, truncated = await _capture_raw_frame(
+        device, adb_binary, timeout, on_timeout)
+    if frame is not None:
+        return frame
+    if on_fallback is not None:
+        on_fallback()
+    frame = await capture_png_frame(
+        device, adb_binary, timeout, recovery_seconds)
+    if frame is not None and truncated:
+        # The phone sent a framebuffer that did not add up: its link cannot
+        # carry one, and the next leg has to know that before it tries.
+        _remember_png(serial)
+    return frame
+
+
+async def _capture_raw_frame(
+    device: Any,
+    adb_binary: str,
+    timeout: float,
+    on_timeout: Callable[[], None] | None = None,
+) -> tuple[Frame | None, bool]:
+    """The raw framebuffer, and whether the phone sent a short one.
+
+    A phone that sent data that does not parse has a link that cannot carry
+    the frame; a phone that sent nothing at all is simply not there.  Only
+    the first is worth remembering.
+    """
+    data = await capture_screen(device, adb_binary, timeout, on_timeout)
+    # Strictly parsed: a foldable with two displays prints a warning ahead of
+    # the framebuffer when no display id is given, and that warning parses as
+    # a width and height. The exact read rejects it, and the PNG below is
+    # asked for with a display id.
+    if data is None:
+        return None, False
+    frame = parse_framebuffer(data, exact=True)
+    return frame, frame is None and bool(data)
+
+
+async def capture_png_frame(
+    device: Any,
+    adb_binary: str,
+    timeout: float,
+    recovery_seconds: float = 20.0,
+) -> Frame | None:
+    """The screen as a PNG, waiting for a phone that has dropped off the bus."""
+    from . import adb_resilience
+
+    serial = str(getattr(device, 'serial', '') or '')
+    deadline = time.monotonic() + recovery_seconds
+    for attempt in range(1, PNG_ATTEMPTS + 1):
+        data = await capture_screen_png(device, adb_binary, timeout)
+        if data is not None:
+            frame = parse_png_framebuffer(data)
+            if frame is not None:
+                return frame
+        if attempt >= PNG_ATTEMPTS or time.monotonic() >= deadline:
+            return None
+        try:
+            await adb_resilience.wait_for_phone(
+                serial, min(deadline, time.monotonic() + 10))
+        except Exception:
+            # A phone that cannot be found is simply not back yet; the next
+            # attempt is the one that has to work.
+            pass
+        await asyncio.sleep(PNG_RETRY_SECONDS)
+    return None
 
 
 def parse_framebuffer(data: bytes, *, exact: bool = False) -> Frame | None:

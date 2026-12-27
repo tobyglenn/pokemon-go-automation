@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import unittest
 from unittest import mock
 
@@ -194,6 +195,27 @@ class ConnectedDeviceSelectionTests(unittest.TestCase):
 
 
 class IOSConnectionDetectionTests(unittest.TestCase):
+    @mock.patch.object(pokemon_fleet.sys, "platform", "darwin")
+    def test_skip_xcode_only_for_corroborated_empty_usb_scan(self) -> None:
+        hub = {"idVendor": 0x05AC, "bDeviceClass": 9}
+        mac = {"idVendor": 0x05AC, "USB Product Name": "Mac"}
+        with (mock.patch.object(pokemon_fleet.subprocess, "run") as run,
+              mock.patch.object(pokemon_fleet.ios_attached_devices, "usb_udids", return_value=set()) as usb):
+            run.return_value = mock.Mock(returncode=0, stdout=plistlib.dumps([hub, mac, {"idVendor": 123}]))
+            self.assertEqual(pokemon_fleet.ios_connected_udids_or_raise(), set())
+            self.assertEqual(run.call_count, 1)
+            usb.return_value = {"wired"}
+            self.assertFalse(pokemon_fleet._usb_excludes_iphones())
+            usb.side_effect = pokemon_fleet.ios_attached_devices.AttachedDeviceError("unavailable")
+            self.assertFalse(pokemon_fleet._usb_excludes_iphones())
+            usb.side_effect = None
+            usb.return_value = set()
+            for rows in ([], [{}], [hub, {"idVendor": 0x05AC}], [mac, {"idVendor": 0x05AC, "USB Product Name": "iPhone"}]):
+                run.return_value.stdout = plistlib.dumps(rows)
+                self.assertFalse(pokemon_fleet._usb_excludes_iphones())
+            run.return_value.stdout = b"unparseable"
+            self.assertFalse(pokemon_fleet._usb_excludes_iphones())
+
     def test_wired_phone_counts_while_coredevice_tunnel_is_restarting(self) -> None:
         self.assertTrue(
             pokemon_fleet.ios_device_is_connected(

@@ -34,6 +34,8 @@ import sys
 import time
 from typing import Awaitable, Callable, Sequence
 
+from . import goplus_schedule
+
 from . import config_paths, fleet_watchdog, pokemon_fleet
 
 
@@ -55,10 +57,19 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # is asked for.
 BATTLES_PER_LEG = 40
 
-# Two legs in a row that played nothing means retrying is not the answer.  One
+# Three legs in a row that played nothing means retrying is not the answer.  One
 # empty leg is ordinary (a phone can stop on the reward page it cannot read),
-# two is a phone that needs a person.
-STALL_LIMIT = 2
+# and two ended the Moto G's day on passing trouble (21 Dec 2026).
+STALL_LIMIT = 3
+
+# A phone that falls off USB mid-day is waited for, not written off: the
+# OnePlus and the Moto G each lost the rest of their battles to a drop of a
+# few minutes (21 Dec 2026).  The wait is the total for one phone's day.
+RECONNECT_WAIT_SECONDS = 45 * 60.0
+RECONNECT_POLL_SECONDS = 15.0
+RECONNECT_REPORT_SECONDS = 300.0
+# Empty legs forgiven because the phone was off the bus when they ended.
+DROPPED_LEG_LIMIT = 8
 
 # A hard ceiling so a phone that reports one battle per leg forever still ends.
 MAX_LEGS = 40
@@ -76,6 +87,20 @@ FINISHED_LINE = re.compile(
     r"(?:\s*\((\d+) of them interrupted\))?"
 )
 DAILY_CAP_LINE = re.compile(r"Daily battle cap reached")
+
+# `[moto-g] Battle 7/40 over (WIN)` -- what a leg prints for each battle it
+# finished.  A leg the watchdog kills never reaches its `Finished:` line, so
+# this is the only record of the battles it did play.
+BATTLE_OVER_LINE = re.compile(r"^\[([^\]]+)\]\s*Battle\s+\d+/\d+\s+over")
+
+
+# A reward that keeps breaking out holds the next set shut; another leg would
+# only reopen the same encounter (moto-g, 26 Nov).
+REWARD_ABANDONED = re.compile(r"Reward catch abandoned")
+
+
+def parse_reward_abandoned(output: str) -> bool:
+    return bool(REWARD_ABANDONED.search(output))
 
 
 def parse_cap_reached(output: str) -> bool:
@@ -106,6 +131,23 @@ def cap_reached_today(name: str, today: str | None = None) -> bool:
     except OSError:
         return False
     return stored == (today or datetime.now().strftime("%Y-%m-%d"))
+
+
+# A leg that stops on a reward it could not catch asks for the catch to be made
+# by hand.  The start-of-day script reads this marker to leave that phone awake
+# instead of putting it to sleep two minutes later (the SE, 3 and 4 Dec).  The
+# caller clears it before each launch, so it only ever describes the last run.
+def reward_marker(name: str) -> Path:
+    return config_paths.state_dir() / "gbl-day" / f"reward-waiting-{name}.txt"
+
+
+def mark_reward_waiting(name: str) -> None:
+    path = reward_marker(name)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(datetime.now().strftime("%Y-%m-%d %H:%M:%S") + "\n")
+    except OSError as exc:
+        print(f"[gbl-day] {name}: could not leave the reward marker ({exc})", flush=True)
 
 
 class GBLDayError(Exception):
@@ -163,6 +205,8 @@ class LegResult:
     # Set when the watchdog stopped this leg rather than the leg ending itself.
     abandoned: str = ""
     cap_reached: bool = False
+    reward_abandoned: bool = False
+    reconnect_due: bool = False
 
 
 def parse_played(output: str) -> dict[str, int]:
@@ -180,13 +224,30 @@ def parse_played(output: str) -> dict[str, int]:
     standing on the league screen with battles still owed to it.  Crediting only
     the battles that were seen through to a result costs at worst one extra leg,
     which the stall rule below ends when it plays nothing.
+
+    A leg the watchdog killed never printed its `Finished:` line, so the
+    battles it did finish are counted from their own lines.  Without that the
+    moto-g's leg -- seven battles, then the watchdog ending it while the phone
+    was off the USB bus -- was read as a leg that played nothing, and two such
+    legs would have ended its day short of the allowance (21 Dec 2026).
     """
     played: dict[str, int] = {}
+    finished: set[str] = set()
+    counted: dict[str, int] = {}
     for line in output.splitlines():
         match = FINISHED_LINE.match(line.strip())
         if match:
             interrupted = int(match.group(3) or 0)
             played[match.group(1).strip()] = max(int(match.group(2)) - interrupted, 0)
+            finished.add(match.group(1).strip())
+            continue
+        over = BATTLE_OVER_LINE.match(line.strip())
+        if over:
+            label = over.group(1).strip()
+            counted[label] = counted.get(label, 0) + 1
+    for label, battles in counted.items():
+        if label not in finished:
+            played.setdefault(label, battles)
     return played
 
 
@@ -412,6 +473,8 @@ async def run_leg(
         last_line=lines[-1] if lines else "",
         abandoned=abandoned,
         cap_reached=parse_cap_reached(output),
+        reward_abandoned=parse_reward_abandoned(output),
+        reconnect_due=any(line.endswith(goplus_schedule.CHECKPOINT) for line in lines),
     )
 
 
@@ -493,16 +556,20 @@ async def play_device_day(
     on_update: Callable[[], None] = lambda: None,
     recover: Recover = _no_recovery,
     still_connected: Connected = _assume_connected,
+    wait_for_reconnect: Recover | None = None,
 ) -> DeviceProgress:
     """Keep starting legs on one phone until its allotment is spent."""
     abandoned_legs = 0
+    dropped_legs = 0
     while not progress.done and progress.legs < MAX_LEGS:
         # A phone that has left the USB bus cannot be driven or recovered, and
         # every further leg would spend a minute failing to find it. Both
         # Androids dropped off mid-run on 2026-08-25 and the day kept going.
         if not still_connected(progress.name):
-            progress.stopped = "phone disconnected"
-            break
+            if wait_for_reconnect is None or not await wait_for_reconnect(progress.name):
+                progress.stopped = "phone disconnected"
+                break
+            await recover(progress.name)
         result = await run(progress.name, progress.remaining)
         progress.legs += 1
         # A leg names itself by whatever label the runner uses.  Usually that is
@@ -521,6 +588,25 @@ async def play_device_day(
             progress.stopped = "daily battle cap reached"
             on_update()
             break
+        if result.reward_abandoned:
+            progress.stopped = ("a set reward would not stay in the ball; "
+                                "catch it by hand to keep battling")
+            mark_reward_waiting(progress.name)
+            on_update()
+            break
+        if result.reconnect_due:
+            if played:
+                progress.stalls = 0
+            on_update()
+            continue
+        if (not played and wait_for_reconnect is not None
+                and dropped_legs < DROPPED_LEG_LIMIT
+                and not still_connected(progress.name)):
+            # The cable ended this leg, not the game: wait at the top of the
+            # loop instead of counting it toward the stall limit.
+            dropped_legs += 1
+            on_update()
+            continue
         if played:
             progress.stalls = 0
         else:
@@ -615,7 +701,24 @@ async def run_day(
         trace = trace_dir / name if trace_dir else None
 
         async def run(device: str, count: int) -> LegResult:
-            return await run_leg(device, count, log_path=log_path, trace=trace)
+            result = await run_leg(device, count, log_path=log_path, trace=trace)
+            if result.reconnect_due:
+                from . import starter
+
+                try:
+                    code = await starter.launch(device, [
+                        "starter.py", "--local", "--devices", device,
+                        "--only", "goplus", "--no-sleep",
+                    ])
+                    if code:
+                        print(f"[gbl-day] {device}: GO Plus reconnect exited {code}", flush=True)
+                except OSError as exc:
+                    print(f"[gbl-day] {device}: GO Plus worker failed to start: {exc}", flush=True)
+                finally:
+                    if not goplus_schedule.seconds_left(device):
+                        goplus_schedule.record_failure(device)
+                await recover_home_screen(device, recover_shots)
+            return result
 
         return run
 
@@ -635,6 +738,28 @@ async def run_day(
             connection_cache["at"] = now
         return name in connection_cache["names"]  # type: ignore[operator]
 
+    waited: dict[str, float] = {}
+
+    async def default_wait(name: str) -> bool:
+        print(f"[gbl-day] {name}: phone is off USB; waiting for it to come back", flush=True)
+        last_report = time.monotonic()
+        while waited.get(name, 0.0) < RECONNECT_WAIT_SECONDS:
+            await asyncio.sleep(RECONNECT_POLL_SECONDS)
+            waited[name] = waited.get(name, 0.0) + RECONNECT_POLL_SECONDS
+            try:
+                names = await asyncio.to_thread(connected_device_names)
+            except Exception:  # noqa: BLE001 - a failed probe is not an answer
+                continue
+            if name in names:
+                connection_cache.update(at=time.monotonic(), names=names)
+                print(f"[gbl-day] {name}: phone is back; carrying on", flush=True)
+                return True
+            if time.monotonic() - last_report >= RECONNECT_REPORT_SECONDS:
+                last_report = time.monotonic()
+                print(f"[gbl-day] {name}: still off USB after {waited[name] / 60:.0f} min "
+                      "of waiting; check its cable", flush=True)
+        return False
+
     recover_shots = (log_dir / "home-recovery") if log_dir is not None else None
 
     async def default_recover(name: str) -> bool:
@@ -652,6 +777,7 @@ async def run_day(
                     on_update=update,
                     recover=recover or default_recover,
                     still_connected=still_connected or default_connected,
+                    wait_for_reconnect=default_wait if runner is None else None,
                 )
                 for device in devices
             )

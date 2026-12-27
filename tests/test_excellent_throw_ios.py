@@ -640,3 +640,79 @@ class AutumnLeavesBallTests(unittest.TestCase):
         # a pop-up's OK button passed the guard.
         with patch.object(thrower, "locate_encounter_buttons", return_value=None):
             self.assertIsNone(thrower.locate_throw_ball(frame, (420, 938)))
+
+
+def _scene() -> Image.Image:
+    """Sky over grass, with a sunlit orange tree crown: the SE's GBL stadium."""
+    image = Image.new("RGB", VIEWPORT, (150, 195, 110))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, VIEWPORT[0], 300), fill=(175, 205, 235))
+    draw.ellipse((90, 70, 250, 230), fill=(215, 125, 40))
+    return image
+
+
+def _vivid_circle(image: Image.Image, center: tuple[int, int], radius: int) -> None:
+    ImageDraw.Draw(image).ellipse(
+        (center[0] - radius, center[1] - radius, center[0] + radius, center[1] + radius),
+        outline=(95, 245, 60),
+        width=4,
+    )
+
+
+class VividCatchRingTests(unittest.TestCase):
+    """The coloured circle read on its own, where the target search goes blind.
+
+    On 3 and 4 Dec 2026 the SE drew the catch circle in hold after hold and
+    logged "no readable circle" for each: at full size it lies over the white
+    target and hides it, and its green runs into the grass behind it, so the
+    seeder's dilated mask joined them into one component too big to keep.
+    """
+
+    def test_a_full_size_circle_over_its_target_reads_as_full(self) -> None:
+        image = _scene()
+        _vivid_circle(image, (187, 323), 84)
+        lock = thrower.vivid_ring_lock(image, None, VIEWPORT)
+        self.assertIsNotNone(lock)
+        assert lock is not None
+        self.assertAlmostEqual(lock.center_x, 187, delta=3)
+        self.assertAlmostEqual(lock.center_y, 323, delta=3)
+        self.assertAlmostEqual(lock.current_radius, 84, delta=4)
+        self.assertAlmostEqual(lock.ratio, 1.0, delta=0.02)
+
+    def test_a_circle_off_the_screen_edge_still_reads(self) -> None:
+        # A drifting Frillish took its circle past the right edge.
+        image = _scene()
+        _vivid_circle(image, (320, 330), 82)
+        lock = thrower.vivid_ring_lock(image, None, VIEWPORT)
+        self.assertIsNotNone(lock)
+        assert lock is not None
+        self.assertAlmostEqual(lock.center_x, 320, delta=4)
+        self.assertAlmostEqual(lock.current_radius, 82, delta=5)
+
+    def test_a_small_circle_measures_against_its_clipped_target(self) -> None:
+        image = _scene()
+        draw = ImageDraw.Draw(image)
+        draw.ellipse((302 - 83, 325 - 83, 302 + 83, 325 + 83), outline=(245, 245, 245), width=3)
+        _vivid_circle(image, (302, 325), 22)
+        lock = thrower.vivid_ring_lock(image, None, VIEWPORT)
+        self.assertIsNotNone(lock)
+        assert lock is not None
+        self.assertAlmostEqual(lock.maximum_radius, 83, delta=5)
+        self.assertAlmostEqual(lock.ratio, 22 / 83, delta=0.06)
+
+    def test_a_ring_free_frame_reads_nothing(self) -> None:
+        # The tree crown's lit edge fits an arc, but it is solid behind it.
+        self.assertIsNone(thrower.vivid_ring_lock(_scene(), None, VIEWPORT))
+
+    def test_a_small_circle_alone_is_not_a_full_size_reading(self) -> None:
+        image = _scene()
+        _vivid_circle(image, (187, 400), 25)
+        self.assertIsNone(thrower.vivid_ring_lock(image, None, VIEWPORT))
+
+    def test_measure_ring_falls_back_to_the_vivid_read(self) -> None:
+        image = _scene()
+        _vivid_circle(image, (187, 323), 84)
+        measured = thrower.measure_ring([_stream_frame(image, 1.0)], None, VIEWPORT)
+        self.assertIsNotNone(measured)
+        assert measured is not None
+        self.assertAlmostEqual(measured.ratio, 1.0, delta=0.05)

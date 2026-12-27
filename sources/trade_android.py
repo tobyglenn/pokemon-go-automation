@@ -166,8 +166,9 @@ async def screencap_raw(device: DeviceAsyncWrapper):
     modes are transient — a killed wedge and a truncated read alike clear on
     the next try against the same device."""
     for attempt in range(1, SCREENCAP_ATTEMPTS + 1):
-        data = await _screencap_once(device)
-        frame = _parse_framebuffer(data) if data is not None else None
+        frame = await android_common.capture_frame(
+            device, ADB_BINARY, SCREENCAP_TIMEOUT,
+            lambda: print(f'    Screen read timed out after {SCREENCAP_TIMEOUT}s'))
         if frame is not None:
             return frame
         if attempt < SCREENCAP_ATTEMPTS:

@@ -247,14 +247,15 @@ async def wait(seconds: float, use_modifier: bool = True):
 
 
 async def screencap_raw(device: DeviceAsyncWrapper):
-    """Grabs the raw framebuffer via `adb exec-out screencap`.
+    """Grabs the screen via `adb exec-out screencap`.
 
     Returns (width, height, offset, data), or None if the screen can't be read.
+    A raw framebuffer that will not survive the wire is read as a PNG instead,
+    and the phone keeps to that for the rest of the run.
     """
-    data = await android_common.capture_screen(
+    return await android_common.capture_frame(
         device, ADB_BINARY, SCREENCAP_TIMEOUT,
         lambda: print(f'    Screen read timed out after {SCREENCAP_TIMEOUT}s'))
-    return None if data is None else android_common.parse_framebuffer(data)
 
 
 def band_of(device: DeviceAsyncWrapper, key: str, fallback: tuple[int, int]) -> tuple[float, float]:

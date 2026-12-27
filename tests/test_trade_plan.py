@@ -274,7 +274,7 @@ class StarterAndDailyTradeTests(unittest.TestCase):
                 mock.patch.object(trade_local, "choose", side_effect=noop), \
                 mock.patch.object(trade_local, "press", side_effect=noop), \
                 mock.patch.object(trade_local, "cancel", side_effect=noop):
-            with self.assertRaises(trade_local.TradeRefused):
+            with self.assertRaises(trade_local.TradePriceRefused):
                 asyncio.run(trade_local.trade_once(
                     a, bad_b, {"android-one": "T1", "android-two": "T2"},
                     {"android-one": "t", "android-two": "t"},

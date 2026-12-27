@@ -140,6 +140,91 @@ class ClaimButtonTests(unittest.TestCase):
             other = claim.claim_buttons(research_screen(rows=1), re.compile("collect", re.I))
         self.assertEqual(len(other), 1)
 
+    def test_bottom_pill_avoids_centered_close_button(self) -> None:
+        image = Image.new("RGB", (480, 1173), CARD_WHITE)
+        pixels = image.load()
+        for y in range(1030, 1115):
+            for x in range(29, 451):
+                pixels[x, y] = CLAIM_ORANGE
+        boxes = [
+            OCRBox(
+                text="CLAIM REWARD",
+                confidence=1.0,
+                x=155,
+                y=1061,
+                width=170,
+                height=22,
+            )
+        ]
+        found = self.buttons(image, boxes)
+        self.assertEqual(len(found), 1)
+        self.assertLess(found[0].point[0], 180)
+
+
+class ReopenResearchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reopens_research_and_switches_tab_when_on_map(self) -> None:
+        device = FakePhone([])
+        device.screenshot_raw = AsyncMock(side_effect=[
+            Image.new("RGB", (480, 1173), CARD_WHITE),
+            Image.new("RGB", (480, 1173), CARD_WHITE),
+        ])
+        research_boxes = [
+            OCRBox(text="RESEARCH", confidence=1.0, x=300, y=80, width=90, height=20),
+            OCRBox(text="TODAY", confidence=1.0, x=60, y=140, width=70, height=20),
+            OCRBox(text="EVENTS", confidence=1.0, x=205, y=140, width=70, height=20),
+            OCRBox(text="SPECIAL", confidence=1.0, x=350, y=140, width=70, height=20),
+        ]
+        with patch.object(
+            claim.gbl_vision, "recognize", side_effect=[[], research_boxes]
+        ), patch.object(
+            claim.gbl_home_recovery, "on_map", side_effect=[True, False]
+        ), patch.object(
+            claim, "active_research_tab", return_value="today"
+        ), patch("asyncio.sleep", AsyncMock()):
+            reopened = await claim.reopen_research_if_on_map(device, target_tab="events")
+        self.assertTrue(reopened)
+        self.assertEqual(len(device.taps), 2)
+        self.assertEqual(device.taps[0], [round(480 * 0.918), round(1173 * 0.850)])
+        self.assertEqual(device.taps[1], [240, 150])
+
+    async def test_after_caught_reward_reopens_research(self) -> None:
+        device = FakePhone([])
+        args = claim.parse_args(["--artifacts", tempfile.mkdtemp(), "--scrolls", "0"])
+        buttons = [
+            [claim.ClaimButton(label="CLAIM REWARD", point=[240, 380], top=340, bottom=420)],
+            [claim.ClaimButton(label="CLAIM REWARD", point=[240, 380], top=340, bottom=420)],
+            [],
+        ]
+        reopen = AsyncMock(return_value=False)
+
+        async def read(_device, _label):
+            return buttons.pop(0) if buttons else []
+
+        with patch.object(claim, "detect_research_tab", AsyncMock(return_value="events")), \
+                patch.object(claim, "reopen_research_if_on_map", reopen), \
+                patch.object(claim, "read_claim_buttons", read), \
+                patch.object(claim, "claim_one", AsyncMock(return_value=(True, True))), \
+                patch.object(claim, "plate_on_screen", AsyncMock(return_value=False)), \
+                patch.object(claim, "encounter_on_screen", AsyncMock(return_value=False)):
+            status = await claim.run_device(device, args)
+        self.assertEqual(status, 0)
+        self.assertGreaterEqual(reopen.await_count, 3)
+
+    async def test_research_screen_never_backs_out_on_false_ball(self) -> None:
+        device = FakePhone([])
+        args = claim.parse_args(["--artifacts", tempfile.mkdtemp(), "--scrolls", "1"])
+        with patch.object(claim, "detect_research_tab", AsyncMock(return_value="events")), \
+                patch.object(claim, "reopen_research_if_on_map", AsyncMock(return_value=False)), \
+                patch.object(claim, "on_research_screen", AsyncMock(return_value=True)), \
+                patch.object(claim, "read_claim_buttons", AsyncMock(return_value=[])), \
+                patch.object(claim, "plate_on_screen", AsyncMock(return_value=False)), \
+                patch.object(claim, "encounter_on_screen", AsyncMock(return_value=True)), \
+                patch.object(claim, "scroll_list", AsyncMock()) as scroll:
+            status = await claim.run_device(device, args)
+        self.assertEqual(status, 0)
+        self.assertEqual(device.shells, [])
+        self.assertEqual(scroll.await_count, 1)
+
 
 class EncounterGuardTests(unittest.TestCase):
     """What counts as "a Pokemon is standing in front of this phone"."""
@@ -152,7 +237,7 @@ class EncounterGuardTests(unittest.TestCase):
 
     def test_a_cp_plate_anywhere_is_an_encounter(self) -> None:
         """The plate rides with the Pokemon, so its height proves nothing."""
-        for text in ("CP 767", "CP1941", "cp 12"):
+        for text in ("CP 767", "CP1941", "cp 12", "Altaria / CP ???", "CP ???"):
             with patch.object(claim.gbl_vision, "recognize", return_value=self.frame_with(text)):
                 self.assertTrue(claim.plate_visible(research_screen(rows=1)), text)
 

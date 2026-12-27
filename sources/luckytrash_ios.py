@@ -454,6 +454,80 @@ def assert_filtered_list(device: IOSDevice, image: Image.Image) -> list[bool]:
     return bits
 
 
+# A tag opened from the TAGS tab is a filter the search box knows nothing
+# about: the box reads "Search" and the tag's name and count sit centred at the
+# top where the TAGS / POKÉMON / EGGS tabs would be (the SE, 4 Dec 2026: "Trash"
+# at 7% of the height, "15" under it). Read by OCR, because an unfiltered list
+# has text in the same place: the tab row, which is what rules it out.
+TAB_LABELS = {"tags", "pokemon", "eggs"}
+
+
+def tag_page_name(image: Image.Image) -> str | None:
+    from . import gbl_vision
+
+    w, h = image.size
+    boxes = gbl_vision.recognize(image, (0, 0, w, int(.25 * h)))
+    words = {gbl_vision.normalize(box.text) for box in boxes}
+    if words & TAB_LABELS:
+        return None
+    if not any(gbl_vision.normalize(box.text) in {"search", "q search"} for box in boxes):
+        return None
+    titles = [box for box in boxes
+              if .04 * h < box.center_y < .09 * h and abs(box.center_x - w / 2) < .2 * w
+              and any(ch.isalpha() for ch in box.text)]
+    if len(titles) != 1:
+        return None
+    return gbl_vision.normalize(titles[0].text) or None
+
+
+def tag_page_count(image: Image.Image) -> int | None:
+    """The number under an open tag's name, which falls by one per transfer."""
+    from . import gbl_vision
+
+    w, h = image.size
+    for box in gbl_vision.recognize(image, (int(.3 * w), int(.08 * h), int(.7 * w), int(.13 * h))):
+        text = box.text.strip().replace(",", "").replace("O", "0").replace("o", "0")
+        if text.isdigit():
+            return int(text)
+    # Vision misses a lone digit ("3" on the SE): count the tiles' CP labels,
+    # which is exact while the page is too short to scroll.
+    boxes = gbl_vision.recognize(image, (0, int(.2 * h), w, int(.85 * h)))
+    tiles = sum(1 for box in boxes if gbl_vision.normalize(box.text).startswith("cp"))
+    return tiles if tiles < 9 else None
+
+
+def filter_lock(device: IOSDevice, image: Image.Image) -> tuple[str, Any]:
+    """("search", band bits) for a typed filter, ("tag", name) for an open tag page."""
+    try:
+        return "search", assert_filtered_list(device, image)
+    except LuckyTrashIOSError as search_refusal:
+        if screen_of(device, image) != "list":
+            raise
+        name = tag_page_name(image)
+        if name is None:
+            raise search_refusal
+        return "tag", name
+
+
+def still_locked(device: IOSDevice, image: Image.Image, lock: tuple[str, Any]) -> None:
+    mode, reference = lock
+    if mode == "tag":
+        if tag_page_name(image) != reference:
+            raise LuckyTrashIOSError(f"The {reference!r} tag page is no longer open. Stopped.")
+        return
+    now, ink, clear_ink = filter_signature(device, image)
+    match = bit_match(reference, now)
+    if match < float(setting(device, "QUERY_MATCH", QUERY_MATCH)):
+        raise LuckyTrashIOSError(
+            f"The search filter changed mid-run (band match {match:.3f}). "
+            "Stopped without transferring anything else."
+        )
+    if ink < float(setting(device, "QUERY_MIN_INK", QUERY_MIN_INK)) or clear_ink < float(
+        setting(device, "FILTER_CLEAR_MIN", FILTER_CLEAR_MIN)
+    ):
+        raise LuckyTrashIOSError("The search filter no longer looks populated. Stopped.")
+
+
 def tile_point(device: IOSDevice, slot: int) -> list[int]:
     x, y = device.coordinates["FIRST_TILE_BTN"]
     pitch_x, pitch_y = device.coordinates["TILE_PITCH"]
@@ -646,12 +720,15 @@ def wait_for_count_change(
 
 def trash_process(device: IOSDevice, limit: int) -> int:
     image = device.screenshot()
-    reference = assert_filtered_list(device, image)
-    _, ink, clear_ink = filter_signature(device, image)
-    print(
-        f"Filter locked in (text ink {ink:.3f}, clear-button ink {clear_ink:.3f})",
-        flush=True,
-    )
+    lock = filter_lock(device, image)
+    if lock[0] == "tag":
+        print(f"Filter locked in (tag page {lock[1]!r})", flush=True)
+    else:
+        _, ink, clear_ink = filter_signature(device, image)
+        print(
+            f"Filter locked in (text ink {ink:.3f}, clear-button ink {clear_ink:.3f})",
+            flush=True,
+        )
 
     done = slot = base = 0
     total = "" if limit >= 10**6 else f" of {limit}"
@@ -659,19 +736,25 @@ def trash_process(device: IOSDevice, limit: int) -> int:
         image = device.screenshot()
         if screen_of(device, image) != "list":
             raise LuckyTrashIOSError("Left the Pokémon storage list unexpectedly")
-        now, ink, clear_ink = filter_signature(device, image)
-        match = bit_match(reference, now)
-        if match < float(setting(device, "QUERY_MATCH", QUERY_MATCH)):
-            raise LuckyTrashIOSError(
-                f"The search filter changed mid-run (band match {match:.3f}). "
-                "Stopped without transferring anything else."
-            )
-        if ink < float(setting(device, "QUERY_MIN_INK", QUERY_MIN_INK)) or clear_ink < float(
-            setting(device, "FILTER_CLEAR_MIN", FILTER_CLEAR_MIN)
-        ):
-            raise LuckyTrashIOSError("The search filter no longer looks populated. Stopped.")
+        still_locked(device, image, lock)
 
         occupied = tile_ink(device, image, slot)
+        remaining = tag_page_count(image) if lock[0] == "tag" else None
+        for _ in range(4 if lock[0] == "tag" and remaining is None else 0):
+            # Read mid-animation, the count is briefly missing; never call a
+            # tag page empty until its count has been read.
+            pause(device, POLL_DELAY, use_modifier=False)
+            image = device.screenshot()
+            still_locked(device, image, lock)
+            remaining = tag_page_count(image)
+            if remaining is not None:
+                break
+        if lock[0] == "tag" and remaining is None:
+            raise LuckyTrashIOSError("Could not read the tag page's count. Stopped.")
+        if remaining is not None:
+            # The grid sits lower once it is too short to scroll, so on a tag
+            # page the count is the occupancy test, not the tile's ink.
+            occupied = 1.0 if remaining > slot else 0.0
         if occupied < float(setting(device, "TILE_OCCUPIED", TILE_OCCUPIED)):
             if slot == base == 0:
                 print("Filter is empty — nothing left to transfer", flush=True)
@@ -709,10 +792,15 @@ def trash_process(device: IOSDevice, limit: int) -> int:
 
 def run_check(device: IOSDevice, screenshot_path: Path) -> None:
     image = device.screenshot()
-    reference = assert_filtered_list(device, image)
-    _, ink, clear_ink = filter_signature(device, image)
+    lock = filter_lock(device, image)
     occupied = tile_ink(device, image, 0)
     image.save(screenshot_path)
+    if lock[0] == "tag":
+        print(f"Check passed: tag page {lock[1]!r}; first tile ink {occupied:.3f}")
+        print(f"Saved {screenshot_path}")
+        return
+    reference = lock[1]
+    _, ink, clear_ink = filter_signature(device, image)
     print(
         f"Check passed: viewport {device.viewport['width']}x{device.viewport['height']}; "
         f"screenshot {image.width}x{image.height}; filter ink {ink:.3f}; "

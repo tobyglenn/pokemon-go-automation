@@ -25,6 +25,7 @@ Steps that only make sense on one screen are checked before they are tapped —
 see "Friends list guard" below.
 """
 
+from . import goplus_schedule
 from . import config_paths
 from . import android_common
 from .android_common import find_display_id  # noqa: F401  re-exported for callers and tests
@@ -498,15 +499,21 @@ async def wait(seconds: float, use_modifier: bool = True):
 
 
 async def screencap_raw(device: DeviceAsyncWrapper):
-    """Grabs the raw framebuffer via `adb exec-out screencap`.
-    Returns (width, height, pixel_offset, data), or None if it can't be read.
+    """Return RGBA screen pixels, using the PNG capture when the raw read fails.
 
-    A wedged read is killed and the caller carries on with that check unguarded.
+    The PNG is kept for the rest of the run once it has been needed: a raw
+    read that fails takes the phone off the bus for a while, so paying for
+    another broken raw read on every screen is what turns a sick link into a
+    run that reads nothing at all.
     """
-    data = await android_common.capture_screen(
+    frame = await android_common.capture_frame(
         device, ADB_BINARY, SCREENCAP_TIMEOUT,
-        lambda: log(device, f'  Screen read timed out after {SCREENCAP_TIMEOUT}s, skipping the check'))
-    return None if data is None else android_common.parse_framebuffer(data, exact=True)
+        on_fallback=lambda: log(
+            device, '  Raw screen read unavailable; retrying with a PNG capture'),
+    )
+    if frame is None:
+        log(device, '  Screen read unavailable after retry')
+    return frame
 
 
 def frame_image(frame: tuple[int, int, int, bytes]) -> Image.Image:
@@ -553,6 +560,67 @@ async def open_through_bag_full_notice(device: DeviceAsyncWrapper) -> bool:
     log(device, '  Item Bag is full; opening the gift for the Stardust only')
     await tap(device, list(point))
     await wait(BAG_FULL_DELAY, True)
+    return True
+
+
+# --- "Open and Stamp" ---
+# Some gifts now carry a stamp, and their postcard's button reads "OPEN AND
+# STAMP" instead of "OPEN". A tap does nothing there: the button has to be held
+# (moto-g, 4 Dec 2026, stuck on it until the operator stamped it by hand).
+# So OPEN_BTN's postcard is read first, and that button is long-pressed where
+# OCR found it. Each hold is tried in turn until the button is gone.
+STAMP_WORD = 'stamp'
+STAMP_HOLD_SECONDS = (3.0, 5.0)
+STAMP_SETTLE = 3
+
+
+def stamp_label(boxes):
+    """The "OPEN AND STAMP" label among OCR boxes (also read split as "AND STAMP"), or None."""
+    from . import gbl_vision
+
+    for box in boxes:
+        text = gbl_vision.normalize(box.text)
+        words = text.split()
+        if STAMP_WORD in words and ('open' in words or text == STAMP_WORD or text.startswith('and ')):
+            return box
+    return None
+
+
+async def stamp_button(device: DeviceAsyncWrapper) -> list[int] | None:
+    """Where the postcard's "OPEN AND STAMP" button is, or None."""
+    frame = await screencap_raw(device)
+    if frame is None:
+        return None
+    from . import gbl_vision
+
+    try:
+        box = stamp_label(gbl_vision.recognize(frame_image(frame)))
+    except (gbl_vision.VisionOCRError, OSError):
+        return None
+    return None if box is None else [box.center_x, box.center_y]
+
+
+async def open_with_stamp(device: DeviceAsyncWrapper) -> bool:
+    """Hold "OPEN AND STAMP" if that is the postcard's button. True when it was."""
+    point = await stamp_button(device)
+    if point is None:
+        return False
+    x, y = point
+    for hold in STAMP_HOLD_SECONDS:
+        log(device, f'  "Open and Stamp" gift: holding the button for {hold:.0f}s')
+        await device.shell(f'input swipe {x} {y} {x} {y} {int(hold * 1000)}')
+        await wait(STAMP_SETTLE, True)
+        again = await stamp_button(device)
+        if again is None:
+            log(device, '  Stamped and opened')
+            return True
+        x, y = again
+    frame = await screencap_raw(device)
+    if frame is not None:
+        save_frame(device, frame, 'stamp-stuck')
+    log(device, '  "Open and Stamp" is still up after holding it; leaving this gift unopened')
+    await tap(device, device.config['CLOSE_BTN'])
+    await wait(POSTCARD_CLOSE_DELAY, True)
     return True
 
 
@@ -608,6 +676,47 @@ async def colored_action_available(
     return frame_point_saturation(frame, point) >= ACTION_MIN_SATURATION
 
 
+def _has_pairing_dialog_card(frame: tuple[int, int, int, bytes]) -> bool:
+    """True when a bright white modal card fills the middle band where Android's pairing dialog sits."""
+    if not isinstance(frame, tuple) or len(frame) != 4:
+        return False
+    width, height, offset, data = frame
+    if not isinstance(width, int) or not isinstance(height, int) or width < 20 or height < 20:
+        return False
+    white = total = 0
+    for yi in range(10):
+        y = int(height * (0.46 + 0.11 * yi / 9))
+        for xi in range(12):
+            x = int(width * (0.15 + 0.70 * xi / 11))
+            i = offset + (y * width + x) * 4
+            r, g, b = data[i], data[i + 1], data[i + 2]
+            total += 1
+            if min(r, g, b) >= 235 and max(r, g, b) - min(r, g, b) <= 20:
+                white += 1
+    return bool(total) and white / total >= 0.45
+
+
+async def dismiss_pairing_dialog(
+    device: DeviceAsyncWrapper, frame: tuple[int, int, int, bytes]
+) -> bool:
+    """Dismiss Android's Go Plus pairing dialog if it is covering the game."""
+    if not _has_pairing_dialog_card(frame):
+        return False
+    from . import gbl_vision
+
+    try:
+        boxes = await asyncio.to_thread(gbl_vision.recognize, frame_image(frame))
+    except (gbl_vision.VisionOCRError, OSError, ValueError):
+        return False
+    cancel = gbl_vision.pairing_cancel_box(boxes)
+    if cancel is None:
+        return False
+    log(device, '  Pokemon GO Plus pairing dialog; tapping Cancel')
+    await tap(device, [cancel.center_x, cancel.center_y])
+    await asyncio.sleep(1.5)
+    return True
+
+
 async def send_button_available(
     device: DeviceAsyncWrapper, point: list[int]
 ) -> bool:
@@ -621,18 +730,22 @@ async def send_button_available(
     reading that ends a run, and it says nothing about which screen was
     actually up; the frame does, so it is written out to be looked at.
     """
-    last = None
-    for attempt in range(SEND_POLL_READS):
-        if attempt:
-            await asyncio.sleep(SEND_POLL_GAP)
-        frame = await screencap_raw(device)
-        if frame is None:
+    for round_ in range(2):
+        last = None
+        for attempt in range(SEND_POLL_READS):
+            if attempt:
+                await asyncio.sleep(SEND_POLL_GAP)
+            frame = await screencap_raw(device)
+            if frame is None:
+                continue
+            last = frame
+            if frame_point_saturation(frame, point) >= ACTION_MIN_SATURATION:
+                return True
+        if round_ == 0 and last is not None and await dismiss_pairing_dialog(device, last):
             continue
-        last = frame
-        if frame_point_saturation(frame, point) >= ACTION_MIN_SATURATION:
-            return True
-    if last is not None:
-        save_frame(device, last, 'send-unlit')
+        if last is not None:
+            save_frame(device, last, 'send-unlit')
+        return False
     return False
 
 
@@ -1028,6 +1141,15 @@ async def keyboard_shown(device: DeviceAsyncWrapper) -> bool:
     return ime_window_visible(str(dump or ''))
 
 
+async def foreground_package(device: DeviceAsyncWrapper) -> str:
+    try:
+        focus = await asyncio.wait_for(
+            device.shell('dumpsys window | grep mCurrentFocus'), SCREENCAP_TIMEOUT)
+    except Exception:
+        return ''
+    return gbl_home_recovery.package_in_front(str(focus or ''))
+
+
 async def escape_battle_screen(device: DeviceAsyncWrapper) -> bool:
     """Backs out of the battle screens, as far as the map.
 
@@ -1066,9 +1188,20 @@ async def walk_home(device: DeviceAsyncWrapper) -> bool:
     is the one screen with no visible way out, and it gets a single turn.
     """
     tried_battle_exit = False
+    restored_game = False
     attempts: dict[str, int] = {}
     keyboard_backs = 0
     for _ in range(WALK_HOME_STEPS):
+        if await foreground_package(device) != gbl_home_recovery.GAME_PACKAGE:
+            if restored_game:
+                log(device, '  Could not verify Pokémon GO in front after reopening it')
+                return False
+            restored_game = True
+            log(device, '  Pokémon GO is not in front; bringing it back before recovering the friends list')
+            target = gbl_home_recovery.AndroidTarget(getattr(device, 'label', device.serial), device.serial)
+            await target.restore()
+            attempts.clear()
+            continue
         if keyboard_backs < 2 and await keyboard_shown(device):
             keyboard_backs += 1
             log(device, '  The keyboard is up (a tap hit a search field) — hiding it')
@@ -1078,11 +1211,9 @@ async def walk_home(device: DeviceAsyncWrapper) -> bool:
         # Read once and keep the picture: a walk that gives up is the one screen
         # nobody can see afterwards, and naming it wrong is how it gives up.
         frame = await screencap_raw(device)
-        screen = None if frame is None else name_screen(frame, device.config)
-        if screen is None:
-            # Unreadable screen: the guard stands down here exactly as it does
-            # in ensure_screen, rather than tapping on a picture it cannot see.
-            return True
+        if frame is None:
+            return False
+        screen = name_screen(frame, device.config)
         if screen == FRIENDS_LIST:
             return True
         steps = STEP_HOME[screen]
@@ -1097,6 +1228,9 @@ async def walk_home(device: DeviceAsyncWrapper) -> bool:
             index += 1
         attempts[screen] = index
         if not points:
+            if await dismiss_pairing_dialog(device, frame):
+                attempts.clear()
+                continue
             # Only from FRIEND_SCREEN, the name the battle screens get. The
             # exit's two taps are sent without reading the screen first, and on
             # the map they would land in the middle of the world — on a Pokemon
@@ -1137,12 +1271,13 @@ async def ensure_screen(
     cycle read off the list, so the cycle takes the answer from here instead.
     """
     want_list = step_name in NEEDS_FRIENDS_LIST
-    screen = await current_screen(device)
-    if screen is None:
-        return None
-    if screen == (FRIENDS_LIST if want_list else FRIEND_SCREEN):
-        return None
     where = FRIENDS_LIST if want_list else FRIEND_SCREEN
+    if await foreground_package(device) == gbl_home_recovery.GAME_PACKAGE:
+        screen = await current_screen(device)
+        if screen is None:
+            raise AutoGifterError(f'Could not verify {where} for {step_name}; stopping the gift sweep.')
+        if screen == where:
+            return None
     log(device, f'  Not on {where} for {step_name} — walking back')
     if await walk_home(device):
         opened = None
@@ -1265,12 +1400,15 @@ async def gift_sequence(
         point = device.config[step.name]
         if step.name == 'SEND_GIFT_BTN' and getattr(device, 'send_gift_point', None):
             point = device.send_gift_point  # found on the screen, see gift_profile
-        log(device, 'Sending', step.name, f'x{step.taps}' if step.taps > 1 else '')
-        for n in range(step.taps):
-            if n:
-                await wait(step.tap_gap, use_modifier=False)
-            await tap(device, point)
-        await wait(step.delay_after, step.use_delay_modifier)
+        if step.name == 'OPEN_BTN' and await open_with_stamp(device):
+            await wait(step.delay_after, step.use_delay_modifier)
+        else:
+            log(device, 'Sending', step.name, f'x{step.taps}' if step.taps > 1 else '')
+            for n in range(step.taps):
+                if n:
+                    await wait(step.tap_gap, use_modifier=False)
+                await tap(device, point)
+            await wait(step.delay_after, step.use_delay_modifier)
 
         if step.name == 'CAN_RECEIVE_GIFT_BTN' and 'SORT_BTN' in device.config:
             direction = await sort_direction(device)
@@ -1305,6 +1443,9 @@ async def gift_process_one(
     await pointer(device, True)
     try:
         for i in range(1, n + 1):
+            if all_mode and goplus_schedule.worker_due():
+                log(device, 'GO Plus reconnect due; pausing between friends')
+                break
             label = str(i) if all_mode else f'{i} of {n}'
             log(device, f'Starting gift {label}')
             # Each cycle asks the phone again rather than carrying last cycle's
@@ -1366,14 +1507,19 @@ async def gift_process(
     ),
                                    return_exceptions=True)
     print()
+    failures = []
     for device, result in zip(devices, results):
-        if isinstance(result, KeyboardInterrupt):
+        if isinstance(result, (KeyboardInterrupt, asyncio.CancelledError)):
             raise result
         if isinstance(result, BaseException):
             log(device, 'stopped:', ' '.join(map(str, result.args)) or repr(result))
+            if not isinstance(result, BagFullStop):
+                failures.append(getattr(device, 'label', device.serial))
         else:
             suffix = 'until idle' if all_mode else f'of {n}'
             log(device, f'finished {result} cycle(s) {suffix}')
+    if failures:
+        raise AutoGifterError(f'Gift sweep incomplete on {", ".join(failures)}')
 
 
 async def get_config(device: DeviceAsyncWrapper) -> CONFIG:
@@ -1520,10 +1666,12 @@ def main():
             asyncio.run(gift_process(devices, n, all_mode=all_mode))
         except AutoGifterError as e:
             print('\n'.join(map(str, e.args)))
+            return 1
         except Exception as e:
             print('Unexpected error:', e.__class__.__name__, e.args)
+            return 1
         except KeyboardInterrupt:
-            pass
+            return 130
     else:
         try:
             interface()
@@ -1542,4 +1690,4 @@ if __name__ == "__main__":
         raise SystemExit(public_result)
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

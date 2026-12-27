@@ -1,0 +1,24 @@
+name: Windows companion
+on:
+  push:
+    branches: [main, 'release/**']
+    paths: ['windows/**', '.github/workflows/windows.yml']
+  pull_request:
+    paths: ['windows/**', '.github/workflows/windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test bridge, compile desktop app and check window startup
+        shell: powershell
+        run: ./windows/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PoGOFleet-Windows
+          path: windows/out/PoGOFleet.exe
+          if-no-files-found: error

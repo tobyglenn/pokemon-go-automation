@@ -7,6 +7,15 @@ from typing import Any
 SCRIPT_DIR = Path(__file__).resolve().parent.parent
 CONFIG_DIR = Path(os.environ.get("POGO_CONFIG_DIR", "~/.config/pokemon-go-automation")).expanduser()
 
+
+def bundled_helper(name: str) -> Path | None:
+    """Use prebuilt Vision helpers only from the standalone app's own bundle."""
+    if SCRIPT_DIR.name == "Workflows" and SCRIPT_DIR.parent.name == "Resources":
+        helper = SCRIPT_DIR.parent.parent / "Helpers" / name
+        if helper.is_file() and os.access(helper, os.X_OK):
+            return helper
+    return None
+
 class ConfigPathError(RuntimeError):
     """A configured path is malformed or missing."""
 

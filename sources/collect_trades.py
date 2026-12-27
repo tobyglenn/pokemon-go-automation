@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import difflib
 import contextlib
 import json
 import re
@@ -36,7 +37,8 @@ from . import (
 OCRBox = clear_pokemon.OCRBox
 CONFIG_NAME = "collect-trades.json"
 DEFAULT_MAX_SKIPS = 6
-ORDINARY_RESERVE = 2
+# No copy counting: a search takes its first tile, and zero results moves to the next search.
+ORDINARY_RESERVE = 0
 
 # Intentionally omits `!#` on donors so non-98Plus tagged tradeables (e.g. ToTrade)
 # are still eligible, while keeping 98Plus and every protected/special category home.
@@ -412,6 +414,63 @@ def _picker_search_field(image: Image.Image, boxes: Sequence[OCRBox]) -> OCRBox 
     return trade_local.picker_field(image, list(boxes)) or trade_local._storage_field_fallback(image, list(boxes))
 
 
+def _field_above_grid(image: Image.Image, boxes: Sequence[OCRBox], field: OCRBox) -> bool:
+    """The search field lies above the first row of Pokémon tiles.
+
+    4 Dec 2026: the OnePlus's "search field" tap landed on the first tile, so
+    it selected a Wimpod and the trade was cancelled three times running."""
+    tiles = clear_pokemon.safe_grid_tiles(image, boxes)
+    return not tiles or field.center_y < min(t.center_y for t in tiles) - image.height * 0.02
+
+
+async def _checked_field(phone, field, image, boxes):
+    if _field_above_grid(image, boxes, field):
+        return field, image
+    await asyncio.sleep(1)
+    image, boxes = await phone.read()
+    await _raise_if_expired(phone, image, boxes)
+    fresh = _picker_search_field(image, boxes)
+    if fresh is not None and _field_above_grid(image, boxes, fresh):
+        return fresh, image
+    raise starter.StepFailed(
+        f"{phone.name}: the search field was not above the Pokémon grid (saved {phone.save(image, 'field-in-grid')})")
+
+
+def _tile_opened(image, boxes) -> bool:
+    """A Pokémon opened from the picker: NEXT on Android, only an X under its HP and CP on the SE."""
+    boxes = list(boxes)
+    if trade_local.detail(image, boxes):
+        return True
+    drawer = any(trade_saved_search.heading(boxes, h) for h in ("see more", "see less", "recommended", "favorite", "recent"))
+    return bool(trade_local.find_box(boxes, "hp") and trade_local.find_box(boxes, "cp")
+                and not drawer and not trade_local.picker(image, boxes))
+
+
+async def _undo_tile_mistap(phone, drawing, labels):
+    """A field tap that selected a Pokémon instead: back to the grid, then the field once more."""
+    if not _tile_opened(drawing, labels):
+        return drawing, labels
+    phone.say("the search-field tap selected a Pokémon instead; returning to the picker")
+    # The selected Pokémon's grid button sits bottom centre (trade_local.cancel).
+    await phone.tap([drawing.width // 2, round(drawing.height - drawing.width * 0.13)], drawing)
+    ok, image, boxes = await trade_local.settle(
+        phone, lambda i, b: trade_local.picker(i, b) or trade_local.expired(b), 6)
+    await _raise_if_expired(phone, image, boxes)
+    field = _picker_search_field(image, boxes) if ok else None
+    if field is None or not _field_above_grid(image, boxes, field):
+        raise starter.StepFailed(
+            f"{phone.name}: could not return from a selected Pokémon to the search field "
+            f"(saved {phone.save(image, 'mistap-selected')})")
+    await phone.tap_box(field, image)
+    await asyncio.sleep(.4)
+    drawing, labels = await phone.read()
+    await _raise_if_expired(phone, drawing, labels)
+    if _tile_opened(drawing, labels):
+        raise starter.StepFailed(
+            f"{phone.name}: the search-field tap selected a Pokémon twice (saved {phone.save(drawing, 'mistap-selected')})")
+    return drawing, labels
+
+
 async def _raise_if_expired(
     phone: starter.Phone,
     image: Image.Image,
@@ -423,7 +482,7 @@ async def _raise_if_expired(
     ok_btn = trade_local.find_box(boxes, "ok", exact=True)
     if ok_btn is not None:
         await phone.tap_box(ok_btn, image)
-    raise starter.StepFailed("the trade expired")
+    raise trade_local.TradeExpired(phone.name)
 
 
 async def _enter_picker_query(
@@ -433,14 +492,21 @@ async def _enter_picker_query(
     boxes: Sequence[OCRBox],
 ) -> bool:
     """Apply the requested filter, returning whether a verified Recent entry supplied it."""
+    image, boxes = await trade_local.reopen_picker(phone, image, list(boxes))
     await _raise_if_expired(phone, image, boxes)
     return await _use_query(phone, term, image, boxes)
 
 
-async def _type_focused_query(phone: starter.Phone, term: str) -> None:
+async def _type_focused_query(phone: starter.Phone, term: str, *, retained_count=None):
+    _forget_applied_search(phone)
+    if hasattr(phone, "_proven_recent_term"):
+        phone._proven_recent_term = None
     if phone.ios:
         if not await phone.ios_keyboard():
             raise starter.StepFailed(f"{phone.name}: the search keyboard did not open")
+        if len(term) > 120 and await trade_saved_search.paste_ios_editor(phone, term):
+            await clear_pokemon._ios_tap_done(phone)
+            return
         await trade_local._clear_ios_native_text(phone)
         dev = phone.target.device
         try:
@@ -453,7 +519,7 @@ async def _type_focused_query(phone: starter.Phone, term: str) -> None:
                 await asyncio.to_thread(clear_pokemon._post_wda_keys, wda_port, term, clear_pokemon.IOS_WDA_KEYS_FREQUENCY)
         except Exception as exc:
             raise trade_local.TradeRefused(f"{phone.name}: iOS WDA fast typing failed: {exc}") from exc
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(0.45)
         image, boxes = await phone.read()
         if not _focused_suffix(boxes, term, image.height):
             raise starter.StepFailed(f"{phone.name}: iOS editor did not show the requested query ending ({phone.save(image, 'query-ending')})")
@@ -472,12 +538,25 @@ async def _type_focused_query(phone: starter.Phone, term: str) -> None:
             await phone.tap_box(done, image)
         else:
             await trade_local.submit(phone)
-        ok, image, boxes = await trade_local.settle(
-            phone, lambda i,b: trade_local.expired(b) or _filtered_grid(i,b,term), 3.5)
+        if retained_count is not None:
+            # Returning from an unchanged native editor may leave Recent covering
+            # the original grid. Back dismisses that drawer without retyping.
+            image, boxes = await phone.read()
+            await _raise_if_expired(phone, image, boxes)
+            if (trade_local._pokemon_header(image, boxes)
+                    and (trade_saved_search.heading(boxes, "see more")
+                         or trade_saved_search.heading(boxes, "see less"))):
+                await asyncio.to_thread(phone.target._adb, "shell", "input keyevent KEYCODE_BACK")
+        def ready(i, b):
+            return trade_local.expired(b) or (_filtered_grid(i, b, term)
+                    and (retained_count is None or
+                         (trade_saved_search._picker_or_storage_grid(i, b)
+                          and clear_pokemon.result_count(b, i.height) == retained_count)))
+        ok, image, boxes = await trade_local.settle(phone, ready, 3.5)
         await _raise_if_expired(phone, image, boxes)
         if ok:
             phone.say("reused exact native search without typing")
-            return
+            return (image, boxes) if retained_count is not None else None
         # Resume normal verified input only when the unchanged text failed to
         # reopen the grid. The drawer may now have lost its native edit focus.
         existing = await clear_pokemon._android_edit_text(phone)
@@ -489,20 +568,57 @@ async def _type_focused_query(phone: starter.Phone, term: str) -> None:
             await phone.tap_box(field, image)
             await asyncio.sleep(.6)
             existing = await clear_pokemon._android_edit_text(phone)
-    if existing is None or (existing.strip() and existing.strip().casefold() != "search"):
-        await trade_local.clear_field(phone, max(len(existing or "") + 20, 150))
-        await asyncio.sleep(0.4)
-        remaining = await clear_pokemon._android_edit_text(phone)
-        if remaining and remaining.strip().casefold() != "search":
-            await trade_local.clear_field(phone, max(len(remaining) + 40, 150))
-
+    if existing is None:
+        # The drawer can stay open with the native editor closed after a Recent
+        # miss. Reacquire focus before sending hundreds of Android key events.
+        image, boxes = await phone.read()
+        await _raise_if_expired(phone, image, boxes)
+        field = _picker_search_field(image, boxes)
+        if field is not None:
+            await phone.tap_box(field, image)
+            existing = await clear_pokemon._android_edit_text(phone)
+        if existing is None:
+            raise trade_local.TradeRefused(f"{phone.name}: Android picker search box did not retain full query "
+                                           "because the native editor did not open")
     expected = term.strip().casefold()
     for attempt in range(2):
-        for pos in range(0, len(term), clear_pokemon.ANDROID_INPUT_BURST):
-            burst = term[pos:pos + clear_pokemon.ANDROID_INPUT_BURST]
+        # Fast path on attempt 0: when Android already holds a long shared prefix
+        # (e.g. stepping `&147` -> `&148` across 400-char return queries), delete
+        # and type only the differing tail; exact EditText verification still runs
+        # below and falls back to full clear+retype on any mismatch.
+        to_type = term
+        if attempt == 0 and existing.strip() and existing.strip().casefold() != "search":
+            common = 0
+            limit = min(len(existing), len(term))
+            while common < limit and existing[common].casefold() == term[common].casefold():
+                common += 1
+            tail_del = len(existing) - common
+            if common >= 40 and tail_del <= 320:
+                if tail_del > 0:
+                    rem = tail_del
+                    first = True
+                    while rem > 0:
+                        step = min(rem, 60)
+                        keys = (["KEYCODE_MOVE_END"] if first else []) + ["KEYCODE_DEL"] * step
+                        await asyncio.to_thread(phone.target._adb, "shell", f"input keyevent {' '.join(keys)}")
+                        rem -= step
+                        first = False
+                    await asyncio.sleep(0.25)
+                else:
+                    await asyncio.to_thread(phone.target._adb, "shell", "input keyevent KEYCODE_MOVE_END")
+                to_type = term[common:]
+            else:
+                await trade_local.clear_field(phone, max(len(existing or "") + 20, 150))
+                await asyncio.sleep(0.4)
+                remaining = await clear_pokemon._android_edit_text(phone)
+                if remaining and remaining.strip().casefold() != "search":
+                    await trade_local.clear_field(phone, max(len(remaining) + 40, 150))
+
+        for pos in range(0, len(to_type), clear_pokemon.ANDROID_INPUT_BURST):
+            burst = to_type[pos:pos + clear_pokemon.ANDROID_INPUT_BURST]
             escaped = burst.replace(" ", "%s").replace("'", "")
             await asyncio.to_thread(phone.target._adb, "shell", f"input text '{escaped}'")
-            if pos + clear_pokemon.ANDROID_INPUT_BURST < len(term):
+            if pos + clear_pokemon.ANDROID_INPUT_BURST < len(to_type):
                 await asyncio.sleep(0.40)
 
         deadline = time.monotonic() + 6.0
@@ -534,7 +650,7 @@ async def _type_focused_query(phone: starter.Phone, term: str) -> None:
         )
 
     await asyncio.to_thread(phone.target._adb, "shell", "input keyevent 66")
-    await asyncio.sleep(2.0)
+    await asyncio.sleep(0.6)
 
 
 def _focused_suffix(boxes, term, height):
@@ -548,6 +664,41 @@ def _focused_suffix(boxes, term, height):
         for text in [box.text, box.text.rstrip("|")]
         for part in [clear_pokemon._compact_search(text)]
     )
+
+
+def _retained_pill_matches(image, boxes, term) -> bool:
+    """The picker's filter pill shows the start of `term` (it clips long searches)."""
+    field = _active_picker_filter_box(image, boxes)
+    if field is None:
+        return False
+    # OCR noise seen on ph-1 (3 Dec): a leading bullet, and "!xl" read as "!x|".
+    shown = (re.sub(r"\s+", "", field.text).lstrip("•·").rstrip(".…")
+             .casefold().replace("|", "l"))
+    want = re.sub(r"\s+", "", term).casefold()[:len(shown)]
+    return len(shown) >= 8 and difflib.SequenceMatcher(None, shown, want).ratio() >= 0.9
+
+
+def _still_applied(phone, image, boxes, term, count, keep_copies) -> bool:
+    """This phone applied `term` itself and nothing has typed since: no re-check.
+
+    3 Dec: ph-1 re-opened its own unchanged TradeReturns search before every
+    trade -- tapping the field, reading the whole query back, closing the
+    keyboard, waiting for the grid -- and a stumble there cancelled trades.
+    A search the phone applied and still shows, with tiles and stock above
+    its reserve, is picked from straight away.
+    """
+    return (getattr(phone, "_applied_picker_term", None) == term
+            and count is not None and count > keep_copies
+            and _retained_pill_matches(image, boxes, term)
+            and bool(clear_pokemon.safe_grid_tiles(image, boxes)))
+
+
+def _forget_applied_search(phone) -> None:
+    """Any typed search ends the trade picker's remembered search (collect_trades._still_applied)."""
+    try:
+        phone._applied_picker_term = None
+    except AttributeError:
+        pass
 
 
 def _exact_visible_query(image, boxes, term):
@@ -567,17 +718,33 @@ async def _editor_matches(phone, term, image, boxes):
 _recent_fallback = {}
 
 
+def has_recent_query(phone, term):
+    return _recent_fallback.get(phone.name) == term
+
+
+def remember_query(phone, term):
+    if _recent_fallback.get(phone.name) != term and hasattr(phone, "_proven_recent_term"):
+        phone._proven_recent_term = None
+    _recent_fallback[phone.name] = term
+
+
 async def _use_query(phone, term, image, boxes):
     """Reuse a verified Recent entry when possible, otherwise type the full query."""
     field = _picker_search_field(image, boxes)
     if field is None:
         raise starter.StepFailed(f"{phone.name}: could not locate the search field")
+    field, image = await _checked_field(phone, field, image, boxes)
     await phone.tap_box(field, image)
-    await asyncio.sleep(.8)
+    await asyncio.sleep(.4)
     drawing, labels = await phone.read()
     await _raise_if_expired(phone, drawing, labels)
+    drawing, labels = await _undo_tile_mistap(phone, drawing, labels)
     drawer_headings = ("see more", "see less", "recommended", "favorite", "recent")
     if not any(trade_saved_search.heading(labels, heading) for heading in drawer_headings):
+        if trade_local.picker_collapsed(labels):
+            # Joining the room can collapse a previously verified picker while
+            # its search field is being tapped. Restore it from the live board.
+            drawing, labels = await trade_local.reopen_picker(phone, drawing, labels)
         # The SE can finish opening storage after the first tap. Retry only
         # on a still-visible grid, using the field from the current frame.
         if starter.storage_open(labels) or trade_local.picker(drawing, labels):
@@ -589,31 +756,51 @@ async def _use_query(phone, term, image, boxes):
                 await _raise_if_expired(phone, drawing, labels)
     if not any(trade_saved_search.heading(labels, heading) for heading in drawer_headings):
         raise starter.StepFailed(f"{phone.name}: search drawer did not open (saved {phone.save(drawing, 'no-search-drawer')})")
-    if _recent_fallback.get(phone.name) == term:
+    if has_recent_query(phone, term):
         # Recent can change between inventory preparation and the timed trade.
-        # Check the entry's filter rather than trusting its position or count.
+        # Verify the native editor on the first reuse in this phone session;
+        # while the same device lock stays held and no other query ran, reuse
+        # Recent[0] directly (and still verify the resulting filtered grid).
         image_for_recent, labels_for_recent = drawing, labels
         if trade_saved_search.heading(labels, "see more"):
+            # Android can absorb the See More tap into its native editor.
+            # Close an OS-confirmed keyboard and use the updated drawer frame.
+            if not phone.ios and any(trade_local.norm(b.text) == "ok"
+                                     and b.center_x > .72 * drawing.width
+                                     and b.center_y > .48 * drawing.height for b in labels):
+                drawing, labels, _ = await trade_saved_search._android_compact_frame(phone, drawing, labels)
             image_for_recent, labels_for_recent = await trade_saved_search._toggle(
                 phone, drawing, labels, "see more", "recent")
         recent = trade_saved_search.icons(image_for_recent, labels_for_recent, "recent")
         if recent:
-            count = await asyncio.to_thread(trade_saved_search.recent_tile_count, image_for_recent,
-                                            labels_for_recent, recent[0])
-            if count is not None:
-                verified = await trade_saved_search._verified_recent(
-                    phone, term, count, image_for_recent, labels_for_recent, _editor_matches)
-                if verified is not None:
+            if getattr(phone, "_proven_recent_term", None) == term:
+                await phone.tap(recent[0], image_for_recent)
+                phone.say("reused proven Recent trade search")
+                return True
+            verified = await trade_saved_search._verified_recent(
+                phone, term, None, image_for_recent, labels_for_recent, _editor_matches,
+                exact_editor=True, apply=True,
+            )
+            if verified:
+                if verified is not True:
                     point, menu_image, _, _ = verified
                     await phone.tap(point, menu_image)
-                    phone.say("reused verified Recent trade search")
-                    return True
+                with contextlib.suppress(AttributeError):
+                    phone._proven_recent_term = term
+                phone.say("reused verified Recent trade search")
+                return True
         _recent_fallback.pop(phone.name, None)
+        with contextlib.suppress(AttributeError):
+            phone._proven_recent_term = None
         drawing, labels = await phone.read()
         await _raise_if_expired(phone, drawing, labels)
         field = _picker_search_field(drawing, labels) or field
         await phone.tap_box(field, drawing)
-        await asyncio.sleep(.6)
+        await asyncio.sleep(.45)
+    elif (not phone.ios and _active_picker_filter_box(image, boxes) is not None
+          and trade_saved_search._picker_or_storage_grid(image, boxes) and _filtered_grid(image, boxes, term)):
+        await _type_focused_query(phone, term, retained_count=clear_pokemon.result_count(boxes, image.height))
+        return False
     await _type_focused_query(phone, term)
     return False
 
@@ -625,10 +812,122 @@ def _filtered_grid(image, boxes, term):
             and clear_pokemon.result_count(boxes, image.height) is not None)
 
 
-async def _wait_query_grid(phone, term):
-    ok, image, boxes = await trade_local.settle(
-        phone, lambda i, b: trade_local.expired(b) or _filtered_grid(i, b, term), 12)
+async def _dismiss_ios_filtered_drawer(phone: starter.Phone, term: str, image: Image.Image, boxes: Sequence[OCRBox]) -> bool:
+    """When iOS Done submits a search but leaves Favorite/See More over the grid, open via Recent."""
+    if not phone.ios:
+        return False
+    if not (trade_saved_search.heading(boxes, "see more") or trade_saved_search.heading(boxes, "see less")):
+        return False
+    if not (clear_pokemon.search_field_matches_query(boxes, term, image.height)
+            and clear_pokemon.result_count(boxes, image.height) is not None):
+        return False
+    # Exit through the search bar's back arrow so iOS commits this query to Recent[0],
+    # then open Recent[0] after exact editor verification (tapping Recent always closes the drawer).
+    field = _picker_search_field(image, boxes)
+    if field is None:
+        return False
+    await phone.tap([round(image.width * 0.095), field.center_y], image)
+    await asyncio.sleep(0.55)
+    image, boxes = await phone.read()
     await _raise_if_expired(phone, image, boxes)
+    field = _picker_search_field(image, boxes)
+    if field is None:
+        return False
+    await phone.tap_box(field, image)
+    ok, image, boxes = await trade_local.settle(
+        phone, lambda _i, b: trade_local.expired(b) or bool(
+            trade_saved_search.heading(b, "see more") or trade_saved_search.heading(b, "see less")), 5)
+    await _raise_if_expired(phone, image, boxes)
+    if not ok:
+        return False
+    if trade_saved_search.heading(boxes, "see more"):
+        image, boxes = await trade_saved_search._toggle(phone, image, boxes, "see more", "recent")
+    recent = trade_saved_search.icons(image, boxes, "recent")
+    if not recent:
+        return False
+    verified = await trade_saved_search._verified_recent(
+        phone, term, None, image, boxes, _editor_matches, exact_editor=True, apply=False,
+    )
+    if verified is None:
+        return False
+    point, menu_image, _, _ = verified
+    await phone.tap(point, menu_image)
+    remember_query(phone, term)
+    with contextlib.suppress(AttributeError):
+        phone._proven_recent_term = term
+    return True
+
+
+async def _resubmit_android_drawer(phone, term, image, boxes):
+    """The Android drawer can stay over a submitted query: focus the field and press Enter again.
+
+    4 Dec 2026, 16:40: ph-1 typed its receiver search and pressed Enter; the
+    drawer stayed over 8 results until the pair was deferred."""
+    drawer = trade_saved_search.heading(boxes, "see more") or trade_saved_search.heading(boxes, "see less")
+    count = clear_pokemon.result_count(boxes, image.height)
+    field = _active_picker_filter_box(image, boxes)
+    if not drawer or not count or field is None:
+        return False, image, boxes
+    phone.say("the search drawer stayed open over the typed search; submitting it again")
+    await phone.tap_box(field, image)
+    await asyncio.sleep(.6)
+    await asyncio.to_thread(phone.target._adb, "shell", "input keyevent 66")
+    ok, image, boxes = await trade_local.settle(
+        phone, lambda i, b: trade_local.expired(b) or _filtered_grid(i, b, term), 8)
+    await _raise_if_expired(phone, image, boxes)
+    return ok, image, boxes
+
+
+async def _wait_query_grid(phone, term, *, empty_offer=None):
+    empty_since = None
+
+    def ready(image, boxes):
+        nonlocal empty_since
+        if trade_local.expired(boxes) or _filtered_grid(image, boxes, term):
+            empty_since = None
+            return True
+        if (empty_offer is not None and not phone.ios
+                and (trade_saved_search.heading(boxes, "see more") or trade_saved_search.heading(boxes, "see less"))
+                and clear_pokemon.search_field_matches_query(boxes, term, image.height)
+                and clear_pokemon.result_count(boxes, image.height) == 0):
+            # The Android drawer can remain over an empty, verified query.
+            # A sustained zero can exhaust this offer without touching a tile.
+            now = time.monotonic()
+            if empty_since is None:
+                empty_since = now
+            return now - empty_since >= 1.25
+        empty_since = None
+        return False
+
+    ok, image, boxes = await trade_local.settle(
+        phone, ready,
+        4.5 if getattr(phone, "ios", False) else 12)
+    await _raise_if_expired(phone, image, boxes)
+    if ok and empty_since is not None:
+        raise trade_local.TradeOver(f"{phone.name}: no {empty_offer} left to offer")
+    if not ok and getattr(phone, "ios", False):
+        if await _dismiss_ios_filtered_drawer(phone, term, image, boxes):
+            ok, image, boxes = await trade_local.settle(
+                phone, lambda i, b: trade_local.expired(b) or _filtered_grid(i, b, term), 8)
+            await _raise_if_expired(phone, image, boxes)
+        else:
+            ok, image, boxes = await trade_local.settle(
+                phone, lambda i, b: trade_local.expired(b) or _filtered_grid(i, b, term), 7.5)
+            await _raise_if_expired(phone, image, boxes)
+    if not ok and not getattr(phone, "ios", False):
+        ok, image, boxes = await _resubmit_android_drawer(phone, term, image, boxes)
+    if not ok:
+        field = _active_picker_filter_box(image, boxes)
+        if field is not None and clear_pokemon.result_count(boxes, image.height) is not None:
+            # OCR can drop the ! operator when a narrow search pill is clipped.
+            # Read the pill itself, and keep the same query and grid checks.
+            pad = max(3, round(image.height * .003))
+            crop = (round(image.width * .09), max(0, field.y - pad),
+                    round(image.width * .94), min(image.height, field.y + field.height + pad))
+            with contextlib.suppress(starter.gbl_vision.VisionOCRError):
+                pill = await asyncio.to_thread(starter.gbl_vision.recognize, image, crop)
+                if _filtered_grid(image, [*boxes, *pill], term):
+                    return image, [*boxes, *pill]
     if not ok:
         raise starter.StepFailed(f"{phone.name}: filtered grid did not open (saved {phone.save(image, 'picker-unverified')})")
     return image, boxes
@@ -637,9 +936,17 @@ async def _wait_query_grid(phone, term):
 async def prepare_saved_query(phone, term, image=None, boxes=None, *, observed=None, min_count=0, max_count=None):
     """Verify an offer outside the timed trade and remember it for Recent lookup."""
     if image is None:
-        await starter.open_storage(phone)
-        await phone.still()
         image, boxes = await phone.read()
+        # Consecutive empty peer tiers leave the phone in filtered storage.
+        # Reuse that live grid instead of going through the map and menu again.
+        if not (starter.storage_open(boxes) and trade_local._pokemon_header(image, boxes)
+                and trade_saved_search._picker_or_storage_grid(image, boxes)
+                and _active_picker_filter_box(image, boxes) is not None
+                and not starter.find_box(boxes, "select all", "transfer", "cancel", exact=True)):
+            image, boxes = await starter.open_storage(phone)
+            if _picker_search_field(image, boxes) is None:
+                await phone.still()
+                image, boxes = await phone.read()
     used = await _use_query(phone, term, image, boxes)
     image, boxes = await _wait_query_grid(phone, term)
     count = clear_pokemon.result_count(boxes, image.height)
@@ -653,13 +960,121 @@ async def prepare_saved_query(phone, term, image=None, boxes=None, *, observed=N
             image, boxes = settled, results
             count = clear_pokemon.result_count(boxes, image.height)
     if observed is not None:
-        observed.update(count=count, labels=[_tile_species_label(image, boxes, tile)
-                                             for tile in clear_pokemon.safe_grid_tiles(image, boxes)])
+        observed.update(
+            count=count,
+            labels=[_tile_species_label(image, boxes, tile) for tile in clear_pokemon.safe_grid_tiles(image, boxes)],
+            frame=(image, boxes),
+        )
+    with contextlib.suppress(AttributeError):
+        phone._last_grid_frame = (image, boxes, time.monotonic())
     if count is not None and count >= min_count and (max_count is None or count <= max_count):
-        _recent_fallback[phone.name] = term
+        remember_query(phone, term)
     else:
         _recent_fallback.pop(phone.name, None)
     return used
+
+
+def _grid_tile_rows(image: Image.Image, boxes: Sequence[OCRBox]) -> list[tuple[tuple[int, str, str], ...]]:
+    """Group visible storage tiles into top-to-bottom rows keyed by (col, cp, species)."""
+    tiles = clear_pokemon.safe_grid_tiles(image, boxes)
+    if not tiles:
+        return []
+    row_band = max(1, int(image.height * 0.06))
+    rows: list[list[tuple[int, int, str, str]]] = []
+    for tile in tiles:
+        col = min(2, max(0, int((tile.center_x / max(1, image.width)) * 3)))
+        cp = trade_local.norm(tile.text)
+        sp = _tile_species_label(image, boxes, tile)
+        if rows and abs(tile.center_y - rows[-1][0][0]) <= row_band:
+            rows[-1].append((tile.center_y, col, cp, sp))
+        else:
+            rows.append([(tile.center_y, col, cp, sp)])
+    return [tuple((col, cp, sp) for _, col, cp, sp in sorted(row, key=lambda item: item[1])) for row in rows]
+
+
+async def scroll_inspect_species(
+    phone: starter.Phone,
+    total_count: int,
+    keep: int,
+    *,
+    valid_species: set[str] | None = None,
+    max_pages: int = 14,
+) -> tuple[list[str], bool]:
+    """Scroll an already-open filtered storage grid to spot species with > keep copies.
+
+    OCR labels remain a search-order hint only; callers still verify exact counts
+    with single-dex queries before trading. Returns (deduplicated_labels, scanned_all).
+    """
+    if not hasattr(phone, "swipe"):
+        return [], False
+    cached = getattr(phone, "_last_grid_frame", None)
+    if cached is not None and time.monotonic() - cached[2] <= 6.0 and cached[0] is not None:
+        image, boxes = cached[0], cached[1]
+    else:
+        return [], False
+    all_rows = _grid_tile_rows(image, boxes)
+    if not all_rows:
+        return [], False
+
+    def counts_of(rows) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for row in rows:
+            for _, _, sp in row:
+                if sp and (valid_species is None or sp in valid_species):
+                    out[sp] = out.get(sp, 0) + 1
+        return out
+
+    if any(n > keep for n in counts_of(all_rows).values()):
+        return [sp for row in all_rows for _, _, sp in row if sp], False
+
+    prev_page = all_rows
+    pages = 0
+    reached_bottom = sum(len(r) for r in all_rows) >= total_count
+    while not reached_bottom and pages < max_pages:
+        w, h = image.size
+        await phone.swipe([w // 2, int(h * 0.78)], [w // 2, int(h * 0.30)], image, seconds=0.75, scroll=False)
+        await asyncio.sleep(0.45)
+        image, boxes = await phone.read()
+        await _raise_if_expired(phone, image, boxes)
+        page_rows = _grid_tile_rows(image, boxes)
+        if not page_rows or page_rows == prev_page:
+            reached_bottom = True
+            break
+        overlap = 0
+        for k in range(min(len(all_rows), len(page_rows)), 0, -1):
+            if all_rows[-k:] == page_rows[:k]:
+                overlap = k
+                break
+        if overlap == len(page_rows):
+            reached_bottom = True
+            break
+        all_rows.extend(page_rows[overlap:])
+        prev_page = page_rows
+        pages += 1
+        if sum(len(r) for r in all_rows) >= total_count:
+            reached_bottom = True
+        if any(n > keep for n in counts_of(all_rows).values()):
+            break
+
+    # Restore the top search bar if scrolling pushed it out of view.
+    if pages > 0:
+        for _ in range(4):
+            if clear_pokemon._active_filter_box(image, boxes) is not None:
+                break
+            w, h = image.size
+            await phone.swipe([w // 2, int(h * 0.28)], [w // 2, int(h * 0.88)], image, seconds=0.15, scroll=False)
+            await asyncio.sleep(0.45)
+            image, boxes = await phone.read()
+            await _raise_if_expired(phone, image, boxes)
+        if clear_pokemon._active_filter_box(image, boxes) is not None:
+            with contextlib.suppress(AttributeError):
+                phone._last_grid_frame = (image, boxes, time.monotonic())
+        else:
+            with contextlib.suppress(AttributeError):
+                phone._last_grid_frame = None
+
+    labels = [sp for row in all_rows for _, _, sp in row if sp]
+    return labels, (reached_bottom or pages > 0)
 
 
 def _tile_species_label(image: Image.Image, boxes: Sequence[OCRBox], tile: OCRBox) -> str:
@@ -693,18 +1108,46 @@ async def choose_filtered_tile(
     picked_species: list[str] | None = None,
     inspect_labels: list[str] | None = None,
     preapplied: bool = False,
+    initial_frame: tuple[Image.Image, list[OCRBox]] | None = None,
 ) -> int:
     """Apply `term` inside the trade picker, confirm count > 0, and open tile `skip_index`.
 
     `preapplied` means the caller already opened `term` as a verified pinned
     favorite (trade_saved_search.open_named_picker): a long query never fits
     the visible field, so it must not be retyped."""
-    image, boxes = await phone.read()
+    image, boxes = initial_frame if initial_frame is not None else await trade_local.read_picker(phone)
     await _raise_if_expired(phone, image, boxes)
+    if trade_local.picker_collapsed(boxes):
+        image, boxes = await trade_local.reopen_picker(phone, image, boxes)
+        preapplied = False
     cur_count = clear_pokemon.result_count(boxes, image.height)
+    if not preapplied and _still_applied(phone, image, boxes, term, cur_count, keep_copies):
+        preapplied = True
+        phone.say(f"{label}: same search still applied ({cur_count}); picking straight away")
     if not preapplied and not (_exact_visible_query(image, boxes, term) and cur_count is not None and cur_count > 0):
-        await _enter_picker_query(phone, term, image, boxes)
-        image, boxes = await _wait_query_grid(phone, term)
+        field = _active_picker_filter_box(image, boxes)
+        retained = None
+        used_recent = False
+        if (keep_copies and not phone.ios and has_recent_query(phone, term) and cur_count is not None
+                and cur_count > keep_copies and field and trade_local.picker(image, list(boxes))
+                and trade_saved_search._picker_or_storage_grid(image, boxes)
+                and clear_pokemon.safe_grid_tiles(image, boxes)):
+            # The trade can retain a long filter behind a clipped pill. Prove
+            # its entire native text, then use the reverified grid and count.
+            await phone.tap_box(field, image)
+            retained = await _type_focused_query(phone, term, retained_count=cur_count)
+            if retained is not None and not trade_local.picker(*retained):
+                raise starter.StepFailed(f"{phone.name}: left the trade picker while verifying its retained search")
+        else:
+            used_recent = await _enter_picker_query(phone, term, image, boxes)
+        try:
+            image, boxes = retained or await _wait_query_grid(phone, term, empty_offer=label)
+        except starter.StepFailed:
+            if used_recent:
+                _recent_fallback.pop(phone.name, None)
+                with contextlib.suppress(AttributeError):
+                    phone._proven_recent_term = None
+            raise
 
     count = clear_pokemon.result_count(boxes, image.height)
     if count == 0:
@@ -722,6 +1165,8 @@ async def choose_filtered_tile(
     if count <= 0:
         await _raise_if_expired(phone, image, boxes)
         raise trade_local.TradeOver(f"no {label} left to offer")
+    with contextlib.suppress(AttributeError):
+        phone._applied_picker_term = term
 
     if not clear_pokemon.safe_grid_tiles(image, boxes):
         _, image, boxes = await trade_local.settle(
@@ -732,10 +1177,12 @@ async def choose_filtered_tile(
         await _raise_if_expired(phone, image, boxes)
 
     if inspect_labels is not None:
+        with contextlib.suppress(AttributeError):
+            phone._last_grid_frame = (image, boxes, time.monotonic())
         inspect_labels.extend(_tile_species_label(image, boxes, t) for t in clear_pokemon.safe_grid_tiles(image, boxes))
         return int(count)
     if keep_copies:
-        if not re.fullmatch(r"[1-9]\d*", term.rsplit("&", 1)[-1]):
+        if not any(re.fullmatch(r"[1-9]\d*", clause.strip()) for clause in term.split("&")):
             raise starter.StepFailed(f"{phone.name}: copy reserve requires a single Pokédex number")
         if count <= keep_copies:
             raise ReserveHeld(count, label)
@@ -780,8 +1227,12 @@ async def choose_filtered_tile(
         )
         await _raise_if_expired(phone, image, boxes)
         if ok:
+            with contextlib.suppress(AttributeError):
+                phone._last_detail_frame = (image, boxes, time.monotonic())
             if picked_species is not None and chosen_sp:
                 picked_species.append(chosen_sp)
+            if not preapplied:
+                remember_query(phone, term)
             return int(count)
     await _raise_if_expired(phone, image, boxes)
     raise trade_local.TradeOver(f"{label} tiles could not be opened (saved {phone.save(image, 'untradeable')})")
@@ -804,6 +1255,8 @@ def parse_args(arguments: Sequence[str] | None = None) -> argparse.Namespace:
                        help="only send the configured collect_all_dex species to the receiver, including the last eligible copy")
     scope.add_argument("--rolycoly-only", action="store_true", help="only collect Rolycoly")
     scope.add_argument("--targets-only", action="store_true", help="collect configured targets into the receiver only")
+    parser.add_argument("--include-last", action="store_true",
+                        help="with --targets-only: also trade each donor's last eligible copy of every target")
     scope.add_argument("--size-only", action="store_true", help="only collect non-98Plus XXS/XXL")
     scope.add_argument("--propose-guaranteed", nargs="*", metavar="DEVICE", default=None,
                        help="quote and park one legendary swap for this pair (or all configured proposal pairs)")
@@ -828,6 +1281,8 @@ def parse_args(arguments: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("select guaranteed pairs with --propose-guaranteed or by proposal ID")
     if guaranteed_action and (args.dry_run or (args.plan and args.propose_guaranteed is None)):
         parser.error("use --propose-guaranteed --plan for ranked inventory without opening a trade")
+    if args.include_last and not args.targets_only:
+        parser.error("--include-last is only supported with --targets-only")
     if args.trades < 1 or args.trades > trade_plan.DAILY_TRADES:
         parser.error(f"--trades must be between 1 and {trade_plan.DAILY_TRADES}")
     args.shots = (args.shots or config_paths.state_dir() / "collect-trades" / "shots").expanduser()
@@ -1066,6 +1521,9 @@ async def run(args: argparse.Namespace, approved=None, *, evening_date=None) -> 
     recv_skip_idx = 0
     reserves = {n: max(ORDINARY_RESERVE, int(getattr(fleet.devices[n], "config", {}).get("trade_keep_last", 0)))
                 for n in [receiver, *donors]}
+    if args.include_last:
+        for n in donors:
+            reserves[n] = 0
     from .collector_day import Offers, OffersChanged, species_catalog
     catalog = species_catalog(clear_cfg_path) if any(reserves.values()) else {}
     recv_pool = Offers([TargetSpec(f"return-{i}", term.rsplit("&", 1)[-1], term)

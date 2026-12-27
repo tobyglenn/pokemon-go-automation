@@ -11,8 +11,13 @@ from sources import fleet_entrypoint, priority_trade
 def main(argv: list[str] | None = None) -> int:
     raw = fleet_entrypoint.apply_registry_override(sys.argv[1:] if argv is None else argv)
     arguments = fleet_entrypoint.clean_scope_flags(raw)
-    if fleet_entrypoint.local_requested(raw):
+    local = fleet_entrypoint.local_requested(raw)
+    if local:
         arguments.append("--local")
+    if not {"--plan", "--help", "-h"} & set(arguments):
+        # Every session starts with the Go Plus reconnect (user, 26 Nov).
+        from sources import starter
+        starter.reconnect_goplus_first("priority_trade", local=local)
     return priority_trade.main(arguments)
 
 

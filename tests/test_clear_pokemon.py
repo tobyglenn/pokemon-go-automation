@@ -279,6 +279,11 @@ class ScreenSafetyGuardTests(unittest.TestCase):
             clear_pokemon.search_field_matches_query([box("Q 60-62,72-73,77-78", 180, 226)], term, img.height)
         )
 
+    def test_shiny_dex_search_tolerates_cyrillic_three_only_for_the_exact_query(self) -> None:
+        boxes = [box("4З3&shiny", 180, 226)]
+        self.assertTrue(clear_pokemon.search_field_matches_query(boxes, "433&shiny", 1334))
+        self.assertFalse(clear_pokemon.search_field_matches_query(boxes, "432&shiny", 1334))
+
     def test_storage_search_field_stays_above_first_tile_row(self) -> None:
         img = _Image(width=750, height=1334)
         # Simulated iOS storage where row 1 CP is missed and only row 3 CP (~740) is visible.
@@ -292,6 +297,38 @@ class ScreenSafetyGuardTests(unittest.TestCase):
         field = clear_pokemon._storage_search_field(img, boxes)
         self.assertLessEqual(field.center_y, int(img.height * 0.215))
         self.assertGreaterEqual(field.center_y, int(img.height * 0.125))
+
+    def test_active_filter_box_ignores_row1_cp_noise_on_tall_screens(self) -> None:
+        img = _Image(width=1224, height=2992)
+        # Razr storage: row-1 CP (~0.204H) falls inside [0.12H, 0.23H] and OCR can add a comma.
+        boxes = [
+            box("TAGS", 173, 155, 127, 47),
+            box("POKÉMON", 490, 147, 239, 49),
+            box("4400 / 5250", 495, 222, 226, 39),
+            box("Q Search", 507, 394, 214, 56),
+            box("CP 5566,", 113, 583, 213, 57),
+            box("CP 4945", 495, 583, 213, 57),
+        ]
+        self.assertIsNone(clear_pokemon._active_filter_box(img, boxes))
+        self.assertEqual(clear_pokemon._storage_search_field(img, boxes).text, "Q Search")
+
+        # Even if OCR misses "Q Search", the noisy CP label must still be ignored.
+        no_search = [b for b in boxes if b.text != "Q Search"]
+        self.assertIsNone(clear_pokemon._active_filter_box(img, no_search))
+
+        # A real active filter above SHOW EVOLUTIONARY LINE is still detected.
+        filtered = [
+            box("4attack,4defense&4hp", 200, 394, 500, 56),
+            box("SHOW EVOLUTIONARY LINE", 300, 520, 420, 40),
+            box("CP 5566,", 113, 620, 213, 57),
+        ]
+        self.assertEqual(clear_pokemon._active_filter_box(img, filtered).text, "4attack,4defense&4hp")
+        # A noisy box below SHOW EVOLUTIONARY LINE is ignored even if it has punctuation.
+        below_evo = [
+            box("SHOW EVOLUTIONARY LINE", 300, 520, 420, 40),
+            box("Mr., Mime", 113, 620, 213, 57),
+        ]
+        self.assertIsNone(clear_pokemon._active_filter_box(img, below_evo))
 
     def test_detail_species_allowed_and_safety_blocks(self) -> None:
         img = _Image()
@@ -482,6 +519,118 @@ class GoHomeLoadingAndNoticeTests(unittest.TestCase):
         self.assertAlmostEqual(taps[0][0], 390, delta=30)
         self.assertAlmostEqual(taps[0][1], 935, delta=30)
 
+    def test_go_home_cancels_a_set_nickname_dialog(self) -> None:
+        dialog = Image.new("RGB", (1316, 2560), (60, 140, 120))
+        map_img = Image.new("RGB", (1316, 2560), (180, 220, 160))
+        taps: list[tuple[int, int]] = []
+
+        class FakeTarget:
+            platform = "android"
+            label = "sample-android-a"
+            front_package = None
+
+            async def restore(self) -> bool:
+                return False
+
+        phone = starter.Phone("sample-android-a", FakeTarget(), Path("/tmp"))
+        screens = iter([dialog, map_img])
+        on_map_vals = iter([False, True])
+        ocr_vals = iter([
+            [box("Set Nickname", 500, 900, 320, 50), box("Sableye", 210, 1100, 200, 50),
+             box("OK", 620, 1365, 80, 50), box("CANCEL", 560, 1570, 200, 50)],
+            [],
+        ])
+
+        async def fake_look():
+            return next(screens)
+
+        async def fake_tap(point, _image=None):
+            taps.append((point[0], point[1]))
+
+        async def noop(_seconds):
+            return None
+
+        with mock.patch.object(phone, "look", side_effect=fake_look), \
+                mock.patch.object(phone, "tap", side_effect=fake_tap), \
+                mock.patch.object(starter.home, "on_map", side_effect=lambda _i: next(on_map_vals)), \
+                mock.patch.object(starter.gbl_vision, "recognize", side_effect=lambda _i: next(ocr_vals)), \
+                mock.patch.object(starter.asyncio, "sleep", side_effect=noop):
+            res = asyncio.run(phone.go_home())
+
+        self.assertIs(res, map_img)
+        self.assertEqual(len(taps), 1)
+        self.assertAlmostEqual(taps[0][0], 660, delta=40)
+        self.assertAlmostEqual(taps[0][1], 1595, delta=40)
+
+    def test_go_home_closes_the_notifications_page_that_reads_as_the_map(self) -> None:
+        notifications = Image.new("RGB", (1316, 2560), (220, 240, 220))
+        map_img = Image.new("RGB", (1316, 2560), (180, 220, 160))
+        taps: list[tuple[int, int]] = []
+
+        class FakeTarget:
+            platform = "android"
+            label = "sample-android-a"
+            front_package = None
+
+            async def restore(self) -> bool:
+                return False
+
+        phone = starter.Phone("sample-android-a", FakeTarget(), Path("/tmp"))
+        screens = iter([notifications, map_img])
+        ocr_vals = iter([
+            [box("NOTIFICATIONS", 200, 130, 380, 50), box("NEWS", 850, 130, 150, 50),
+             box("received 5 items from your Gift!", 380, 400, 700, 50)],
+            [],
+        ])
+
+        async def fake_look():
+            return next(screens)
+
+        async def fake_tap(point, _image=None):
+            taps.append((point[0], point[1]))
+
+        async def noop(_seconds):
+            return None
+
+        with mock.patch.object(phone, "look", side_effect=fake_look), \
+                mock.patch.object(phone, "tap", side_effect=fake_tap), \
+                mock.patch.object(starter.home, "on_map", return_value=True), \
+                mock.patch.object(starter, "close_button", return_value=[657, 2387]), \
+                mock.patch.object(starter.gbl_vision, "recognize", side_effect=lambda _i: next(ocr_vals)), \
+                mock.patch.object(starter.asyncio, "sleep", side_effect=noop):
+            res = asyncio.run(phone.go_home())
+
+        self.assertIs(res, map_img)
+        self.assertEqual(taps, [(657, 2387)])
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EditTextMonkeyBlockTests(unittest.TestCase):
+    XML = ('<?xml version="1.0"?><hierarchy rotation="0"><node class="android.widget.EditText" '
+           'text="ultra beasts&amp;!shadow" /></hierarchy>')
+
+    def _phone(self, outputs):
+        calls = []
+
+        def adb(*args):
+            calls.append(args)
+            if args[:2] == ("exec-out", "uiautomator"):
+                return SimpleNamespace(stdout=outputs.pop(0), stderr="")
+            return SimpleNamespace(stdout="", stderr="")
+
+        return SimpleNamespace(target=SimpleNamespace(_adb=adb), say=lambda *_: None), calls
+
+    def test_a_leftover_monkey_is_stopped_and_the_dump_retried(self):
+        phone, calls = self._phone(["Killed \n", self.XML])
+        with mock.patch.object(clear_pokemon.asyncio, "sleep", new=mock.AsyncMock()):
+            text = asyncio.run(clear_pokemon._android_edit_text(phone))
+        self.assertEqual(text, "ultra beasts&!shadow")
+        self.assertIn(("shell", "pkill -f com.android.commands.monkey"), calls)
+
+    def test_a_working_dump_never_stops_monkey(self):
+        phone, calls = self._phone([self.XML])
+        self.assertEqual(asyncio.run(clear_pokemon._android_edit_text(phone)), "ultra beasts&!shadow")
+        self.assertEqual(len(calls), 1)

@@ -190,3 +190,51 @@ class UltraBallTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChooserLabelTests(unittest.TestCase):
+    """The chooser lists only the balls the bag holds (moto-g had no Ultra Balls, 26 Nov)."""
+
+    @staticmethod
+    def box(text: str, x: int, y: int) -> gbl_vision.OCRBox:
+        return gbl_vision.OCRBox(text, 1.0, x - 60, y - 15, 120, 30)
+
+    def pick(self, labels: list[tuple[str, int, int]], want_ultra: bool):
+        image = Image.new("RGB", (720, 1600))
+        boxes = [self.box(*label) for label in labels]
+        with patch.object(gbl_vision, "recognize", return_value=boxes):
+            return throw.labelled_ball_point(image, want_ultra)
+
+    def test_a_legendary_takes_the_ultra_ball_when_listed(self) -> None:
+        point = self.pick([("POKÉ BALL", 135, 1443), ("GREAT BALL", 360, 1443),
+                           ("ULTRA BALL", 585, 1443), ("MASTER BALL", 135, 1570)], True)
+        self.assertEqual(point[0], 585)
+        self.assertLess(point[1], 1443)
+
+    def test_no_ultra_ball_falls_back_to_the_great_ball_never_the_master_ball(self) -> None:
+        point = self.pick([("POKÉ BALL", 135, 1443), ("GREAT BALL", 360, 1443),
+                           ("MASTER BALL", 135, 1570)], True)
+        self.assertEqual(point, [360, 1443 - round(720 * throw.BALL_ABOVE_LABEL)])
+
+    def test_only_a_master_ball_means_no_choice(self) -> None:
+        self.assertIsNone(self.pick([("MASTER BALL", 135, 1570)], True))
+        self.assertIsNone(self.pick([("MASTER BALL", 135, 1570)], False))
+
+    def test_an_ordinary_throw_takes_the_great_ball_over_an_ultra(self) -> None:
+        point = self.pick([("GREAT BALL", 360, 1443), ("ULTRA BALL", 585, 1443)], False)
+        self.assertEqual(point[0], 360)
+
+
+class SwapClosesAnUnusableSheetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_sheet_is_closed_when_no_wanted_ball_is_named(self) -> None:
+        image = Image.new("RGB", (720, 1600))
+        device = SimpleNamespace(label="test-android", viewport=(720, 1600), tap=AsyncMock())
+        with patch.object(throw, "capture_frame", AsyncMock(return_value=(image, 0))), \
+                patch.object(throw, "encounter_button", return_value=[630, 1340]), \
+                patch.object(throw, "labelled_ball_point", return_value=None), \
+                patch.object(throw, "ball_in_hand", return_value=False), \
+                patch.object(throw.asyncio, "sleep", AsyncMock()), TemporaryDirectory() as directory:
+            self.assertFalse(await throw.swap_to_ball(device, Path(directory), throw.ULTRA_CHOICE_X))
+        taps = [call.args[0] for call in device.tap.await_args_list]
+        self.assertIn([360, 720], taps)
+        self.assertNotIn([135, 1450], taps)

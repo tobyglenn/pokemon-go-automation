@@ -1,4 +1,5 @@
 import io
+import asyncio
 import os
 import unittest
 from unittest.mock import Mock, patch
@@ -7,6 +8,17 @@ from sources import gbl_home_recovery, remote_target
 
 
 class RemoteReplyTests(unittest.TestCase):
+    def test_only_capable_workers_receive_one_capture_mode_request(self):
+        for advertises in (False, True):
+            with self.subTest(advertises=advertises):
+                proc = Mock(stdin=io.StringIO(), stdout=io.StringIO('{"id":1,"ok":true}\n'))
+                proc.poll.return_value = None
+                target = remote_target.RemoteTarget("phone", "peer", "android", proc,
+                                                    ready={"fast_usb_screens": advertises})
+                asyncio.run(target.enable_trade_screens())
+                asyncio.run(target.enable_trade_screens())
+                self.assertEqual(proc.stdin.getvalue().count("enable_trade_screens"), int(advertises))
+
     def target(self, replies):
         proc = Mock(stdin=io.StringIO(), stdout=io.StringIO(replies))
         proc.poll.return_value = None

@@ -25,6 +25,7 @@ from selenium.webdriver.common.actions import interaction
 from selenium.webdriver.common.actions.action_builder import ActionBuilder
 from selenium.webdriver.common.actions.pointer_input import PointerInput
 
+from . import goplus_schedule
 from . import config_paths, gbl_vision, gift_android, gift_profile, gift_sort, ios_wda_cleanup, starter_ios_session
 
 if TYPE_CHECKING:
@@ -842,6 +843,12 @@ def run_gifts(
             ):
                 ensure_screen(driver, points, step.name, scroll, probe)
 
+            if all_mode and not dry_run and step.name == "OPEN_BTN" and open_with_stamp(driver, points):
+                opened = True
+                delay = step.delay_after + (delay_modifier if step.use_delay_modifier else 0)
+                time.sleep(max(delay, 0))
+                continue
+
             if all_mode and not dry_run and step.name == "OPEN_BTN":
                 # Gift screen only exists if friend actually has incoming gift.
                 opened = (
@@ -1024,6 +1031,58 @@ def open_button_visible(driver: webdriver.Remote, point: list[int]) -> bool:
         return False
 
 
+def stamp_button_point(driver: webdriver.Remote) -> list[int] | None:
+    """The postcard's "OPEN AND STAMP" button in logical points, or None."""
+    try:
+        image = screenshot_image(driver)
+        if not isinstance(image, Image.Image):
+            return None
+        box = gift_android.stamp_label(gbl_vision.recognize(image))
+        if box is None:
+            return None
+        scale = image.width / float(driver.get_window_rect()["width"])
+        return [int(round(box.center_x / scale)), int(round(box.center_y / scale))]
+    except Exception:  # noqa: BLE001 - an unread screen is a plain OPEN
+        return None
+
+
+def open_with_stamp(driver: webdriver.Remote, points: dict) -> bool:
+    """Hold "OPEN AND STAMP" if that is the postcard's button; True when it was.
+
+    A tap does nothing on that button (moto-g, 4 Dec 2026); it has to be held.
+    """
+    point = stamp_button_point(driver)
+    if point is None:
+        return False
+    for hold in gift_android.STAMP_HOLD_SECONDS:
+        print(f'  "Open and Stamp" gift: holding the button for {hold:.0f}s', flush=True)
+        driver.execute_script("mobile: touchAndHold", {"x": point[0], "y": point[1], "duration": hold})
+        time.sleep(gift_android.STAMP_SETTLE)
+        again = stamp_button_point(driver)
+        if again is None:
+            print("  Stamped and opened", flush=True)
+            return True
+        point = again
+    print('  "Open and Stamp" is still up after holding it; leaving this gift unopened', flush=True)
+    if "CLOSE_BTN" in points:
+        tap(driver, points["CLOSE_BTN"])
+        time.sleep(2)
+    return True
+
+
+def incoming_postcard_visible(driver: webdriver.Remote) -> bool:
+    """Read the incoming gift card's OPEN button independently of calibration."""
+    try:
+        image = screenshot_image(driver)
+        if not isinstance(image, Image.Image):
+            return False
+        crop = (image.width // 5, int(image.height * .73), image.width * 4 // 5, int(image.height * .90))
+        boxes = gbl_vision.recognize(image, crop)
+        return any(gbl_vision.normalize(box.text) == "open" and box.confidence >= .4 for box in boxes)
+    except Exception:
+        return False
+
+
 def bag_full_visible(driver: webdriver.Remote) -> bool:
     """Recognize the full Item Bag notice without pressing its upgrade button."""
     try:
@@ -1169,6 +1228,16 @@ def run_gifts_v3(
                 time.sleep(1)
         return False
 
+    def close_incoming_postcard() -> bool:
+        if not incoming_postcard_visible(driver):
+            return False
+        print("  Incoming gift is on screen; closing it before advancing", flush=True)
+        log_tap("CLOSE_BTN")
+        pause(2, modified=True)
+        if not wait_for_friend_profile():
+            raise GifterError("Could not return to the friend profile from an incoming gift")
+        return True
+
     def sent_is_confirmed() -> bool:
         for attempt in range(SEND_CONFIRM_ATTEMPTS):
             if friend_profile_visible() and send_gift_point(driver) is None:
@@ -1273,6 +1342,9 @@ def run_gifts_v3(
         return True
 
     for gift_number in range(1, count + 1):
+        if all_mode and goplus_schedule.worker_due():
+            print("GO Plus reconnect due; pausing between friends", flush=True)
+            break
         try:
             label = str(gift_number) if all_mode else f"{gift_number}/{count}"
             print(f"Gift {label}", flush=True)
@@ -1357,22 +1429,20 @@ def run_gifts_v3(
                     pause(1.5)
                     send_active, send_saturation = wait_for_selected_gift()
                 if not send_active:
-                    outgoing_available = False
-                    print(
-                        "  No selected outgoing gift: "
-                        f"SEND_BTN saturation {send_saturation:.1f} "
-                        f"(< {send_min_saturation:.1f})",
-                        flush=True,
-                    )
-                    # On the picker/detail screen this coordinate is the real X.
-                    log_tap("CLOSE_BTN")
-                    pause(2, modified=True)
-                    if not friend_profile_visible():
-                        raise GifterError(
-                            "Could not leave the outgoing-gift picker after no gift "
-                            "was selected"
+                    if not close_incoming_postcard() and not friendship_heading_visible(driver):
+                        print(
+                            "  No selected outgoing gift: "
+                            f"SEND_BTN saturation {send_saturation:.1f} "
+                            f"(< {send_min_saturation:.1f})",
+                            flush=True,
                         )
-                    print("Stopping: no selectable outgoing gift remains", flush=True)
+                        log_tap("CLOSE_BTN")
+                        pause(2, modified=True)
+                        if not close_incoming_postcard():
+                            if not wait_for_friend_profile():
+                                raise GifterError("Could not leave the outgoing-gift picker after no gift was selected")
+                            outgoing_available = False
+                            print("Stopping: no selectable outgoing gift remains", flush=True)
                 else:
                     print(
                         f"  SEND_BTN active (saturation {send_saturation:.1f})",

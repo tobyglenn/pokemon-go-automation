@@ -116,7 +116,9 @@ class CatchTuningIsolationTests(unittest.IsolatedAsyncioTestCase):
         real_tuner = throw_tuning.SolTuner
 
         def tuner(*args, **kwargs):
-            instance = real_tuner(*args, **kwargs)
+            # Inject before provider selection. The installed CLI and a user's
+            # saved backend (including Off) must have no effect on this test.
+            instance = real_tuner(*args, runner=review, **kwargs)
             tuners.append(instance)
             return instance
 
@@ -139,7 +141,7 @@ class CatchTuningIsolationTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as directory, \
                 mock.patch.object(throw_tuning, "SolTuner", side_effect=tuner), \
-                mock.patch.object(throw_tuning, "run_sol", side_effect=review), \
+                mock.patch.object(throw_tuning, "run_ai", side_effect=AssertionError("Unexpected live review")) as live, \
                 mock.patch.object(catch_awarded_android, "catch_one", side_effect=encounter), \
                 mock.patch.object(catch_awarded_android, "clear_catch_screens", mock.AsyncMock()), \
                 mock.patch("sys.stdout", new_callable=io.StringIO) as output:
@@ -150,6 +152,8 @@ class CatchTuningIsolationTests(unittest.IsolatedAsyncioTestCase):
             results = await asyncio.gather(*(catch_rewards.run_phone(phone, args) for phone in (one, two)))
             for instance in tuners:
                 instance._thread.join(5)
+                self.assertFalse(instance._thread.is_alive())
+            live.assert_not_called()
             self.assertIs(sys.stdout, output)
         self.assertEqual(results, [0, 0])
         self.assertEqual(len(prompts), 2)

@@ -556,6 +556,7 @@ async def run_berries(device: IOSBerryDevice, spend_cap: int | None) -> int:
     budget = spend_cap
     chosen: str | None = None
     seen: list[list[bool]] = []
+    rechecks: dict[int, int] = {}
     idle = 0
     reverse = False
     swept_back = False
@@ -563,15 +564,18 @@ async def run_berries(device: IOSBerryDevice, spend_cap: int | None) -> int:
         android_berry.MAX_DEFENDERS * android_berry.MAX_TURNS_PER_DEFENDER * 2
     ):
         card = await card_fingerprint(device)
-        already_seen = card is not None and any(
-            android_berry.cards_match(card, old) for old in seen
-        )
+        match = next((i for i, old in enumerate(seen)
+                      if card is not None and android_berry.cards_match(card, old)), None)
+        already_seen = match is not None
         should_feed = not already_seen
         if already_seen:
-            if await berry_offered(device) is None:
+            if rechecks.get(match, 0) >= android_berry.MAX_RECHECKS:
+                idle += 1
+            elif await berry_offered(device) is None:
                 idle += 1
             else:
                 should_feed = True
+                rechecks[match] = rechecks.get(match, 0) + 1
                 log(device, "Previously seen defender still offers a berry; feeding again")
         if should_feed:
             if already_seen:
@@ -586,8 +590,8 @@ async def run_berries(device: IOSBerryDevice, spend_cap: int | None) -> int:
                 log(device, f"Defender {number}: feeding")
             count, stop, chosen = await feed_defender(device, chosen, budget)
             log(device, f"sent {count} feed attempt{'s' if count != 1 else ''}")
-            if already_seen and count == 0:
-                idle += 1
+            if already_seen:
+                idle += 1  # a recheck never restarts the search for unseen defenders
             else:
                 idle = 0
             if budget is not None:

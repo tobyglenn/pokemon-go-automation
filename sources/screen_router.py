@@ -27,6 +27,7 @@ from typing import Callable
 from PIL import Image
 
 from . import (
+    android_common,
     berry_android,
     berry_ios,
     catch_awarded_android,
@@ -187,7 +188,7 @@ def command(job: str, specs: list[pokemon_fleet.DeviceSpec], args: argparse.Name
     chosen: list[str] = []
     for spec in specs:
         chosen += ["--devices", spec.name if spec.platform == "ios" else spec.identifier]
-    return ["catch.py", *chosen]
+    return ["catch.py", "--local", *chosen]
 
 
 async def launch(arguments: list[str]) -> int:
@@ -204,7 +205,13 @@ async def adb_states() -> dict[str, str]:
         berry_android.ADB_BINARY, "devices",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
-    stdout, stderr = await process.communicate()
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=8)
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        await android_common.kill_and_reap(process)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        raise RuntimeError("adb devices timed out after 8 seconds") from exc
     if process.returncode:
         raise RuntimeError(stderr.decode(errors="replace").strip() or "adb devices failed")
     states = {}
@@ -218,7 +225,7 @@ async def adb_states() -> dict[str, str]:
 async def attached_androids(specs: list[pokemon_fleet.DeviceSpec] = ()) -> dict:
     try:
         states = await adb_states()
-        devices = await berry_android.ClientAsync().devices()
+        devices = await asyncio.wait_for(berry_android.ClientAsync().devices(), timeout=8)
     except Exception as exc:
         print(f"No Android phones read ({exc})")
         return {}

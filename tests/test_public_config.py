@@ -94,6 +94,22 @@ class MachineRoutingTests(unittest.TestCase):
         self.assertEqual(set(routed), {"worker"})
         self.assertEqual(routed["worker"], ["--devices", "android-two", "--plan"])
 
+    def test_repeated_devices_route_across_machines_and_collapse_cleanly(self):
+        routed = fleet_entrypoint.route_machine_arguments(
+            ["--devices", "android-one", "--dry-run", "--devices", "android-two"]
+        )
+        self.assertEqual(
+            routed,
+            {
+                "controller": ["--devices", "android-one", "--dry-run"],
+                "worker": ["--devices", "android-two", "--dry-run"],
+            },
+        )
+
+    def test_raw_configured_android_serial_routes_to_its_owner(self):
+        routed = fleet_entrypoint.route_machine_arguments(["--devices", "TEST_SERIAL_B", "--dry-run"])
+        self.assertEqual(routed, {"worker": ["--devices", "TEST_SERIAL_B", "--dry-run"]})
+
     def test_pair_cannot_span_hosts(self):
         with self.assertRaisesRegex(pokemon_fleet.FleetError, "same host"):
             fleet_entrypoint.route_machine_arguments(["--pair", "android-one", "android-two", "--plan"])

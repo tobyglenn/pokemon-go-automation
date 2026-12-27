@@ -3,6 +3,7 @@ from __future__ import annotations
 from tests import support as _test_support
 
 import asyncio
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -417,9 +418,9 @@ class RewardEncounterTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(done)
         device.trace_path.assert_awaited_once()
 
-    async def test_a_mon_that_will_not_stay_caught_is_left(self) -> None:
-        # Four Great Balls, not a morning: whatever is left over goes to the
-        # ordinary recovery, which is where the run was going anyway.
+    async def test_a_mon_that_will_not_stay_caught_keeps_being_thrown_at(self) -> None:
+        # No fleeing a reward (user, 17 Dec 2026): a flee only had the card
+        # pay the same encounter out again. It keeps throwing.
         device = self.device()
         image = type("FakeImage", (), {"width": 750, "height": 1334})()
         device.screenshot = AsyncMock(return_value=image)
@@ -435,7 +436,7 @@ class RewardEncounterTests(unittest.IsolatedAsyncioTestCase):
         ):
             done = await gbl_ios.take_reward_encounter(device)
         self.assertFalse(done)
-        self.assertEqual(device.trace_path.await_count, gbl_ios.ENCOUNTER_THROWS)
+        self.assertGreater(device.trace_path.await_count, gbl_ios.ENCOUNTER_THROWS)
 
     async def test_the_caught_page_is_closed_on_the_configured_x(self) -> None:
         device = self.device()
@@ -572,6 +573,78 @@ class PreinstalledWDAFallbackTests(unittest.TestCase):
         self.stop_wda.assert_called_once_with("UDID-1")
 
 
+class RewardFlickAimTests(unittest.IsolatedAsyncioTestCase):
+    """Reward flicks lean towards the plate, and trust a ball the test refused twice."""
+
+    device = staticmethod(RewardEncounterTests.device)
+    no_berry = staticmethod(RewardEncounterTests.no_berry)
+    ball = staticmethod(RewardEncounterTests.ball)
+
+    def test_the_flick_leans_towards_a_pokemon_off_to_one_side(self) -> None:
+        # A Frillish at the right edge took twelve straight-up flicks (SE, 4 Dec).
+        device = self.device()
+        image = type("FakeImage", (), {"width": 750, "height": 1334})()
+        plate = gbl_vision.OCRBox("Frillish / CP 707", 1.0, 520, int(1334 * 0.29), 200, 40)
+        aim = gbl_ios.reward_flick_aim(device, image, [plate])
+        self.assertIsNotNone(aim)
+        end_x = aim(self.ball(606), 300, (375, 667))
+        self.assertGreater(end_x, 187)
+
+    def test_a_centred_pokemon_keeps_the_straight_flick(self) -> None:
+        device = self.device()
+        image = type("FakeImage", (), {"width": 750, "height": 1334})()
+        plate = gbl_vision.OCRBox("Frillish / CP 707", 1.0, 275, int(1334 * 0.29), 200, 40)
+        aim = gbl_ios.reward_flick_aim(device, image, [plate])
+        self.assertIsNotNone(aim)
+        self.assertEqual(aim(self.ball(606), 300, (375, 667)), 187)
+
+    def test_the_ball_count_is_not_aimed_at(self) -> None:
+        device = self.device()
+        image = type("FakeImage", (), {"width": 750, "height": 1334})()
+        count = gbl_vision.OCRBox("164", 1.0, 460, 1260, 50, 30)
+        self.assertIsNone(gbl_ios.reward_flick_aim(device, image, [count]))
+
+    async def test_a_second_refusal_in_a_row_trusts_the_hand(self) -> None:
+        # Each refusal swaps a ball in; refusing again is the test misreading it.
+        device = self.device()
+        image = type("FakeImage", (), {"width": 750, "height": 1334})()
+        device.screenshot = AsyncMock(return_value=image)
+        catch = [gbl_vision.OCRBox("CP 1219", 1.0, 300, int(1334 * 0.30), 120, 30)]
+        card = [gbl_vision.OCRBox("GO BATTLE LEAGUE", 1.0, 235, 680, 246, 21)]
+        trusts: list[bool] = []
+
+        async def flick(_device, _image, **kwargs):
+            trusts.append(kwargs["trust_hand"])
+            if len(trusts) == 1:
+                kwargs["report"]["hand_refused"] = True
+                return False
+            return True
+
+        with (
+            patch.object(gbl_ios.gbl_vision, "recognize", side_effect=[catch, catch, card]),
+            patch.object(gbl_ios, "wait", new=AsyncMock()),
+            patch.object(gbl_ios, "open_excellent_thrower", return_value=None),
+            patch.object(gbl_ios, "throw_ball", side_effect=flick),
+        ):
+            done = await gbl_ios.take_reward_encounter(device)
+        self.assertTrue(done)
+        self.assertEqual(trusts, [False, True])
+
+    async def test_a_refused_flick_says_so(self) -> None:
+        device = self.device()
+        report: dict = {}
+        with (
+            patch.object(gbl_ios.excellent_throw_ios, "ball_in_hand", return_value=False),
+            patch.object(
+                gbl_ios.excellent_throw_ios, "locate_throw_ball", return_value=self.ball(606)
+            ),
+            patch.object(gbl_ios, "swap_to_ball", new=AsyncMock()),
+        ):
+            thrown = await gbl_ios.throw_ball(device, object(), report=report)
+        self.assertFalse(thrown)
+        self.assertTrue(report.get("hand_refused"))
+
+
 class ExcellentRewardThrowTests(unittest.IsolatedAsyncioTestCase):
     """The reward catch is thrown by scripts/excellent_throw.py's routine, not the flick.
 
@@ -684,7 +757,9 @@ class ExcellentRewardThrowTests(unittest.IsolatedAsyncioTestCase):
             artifacts=Path("reward-catch"),
         )
         with (
-            patch.object(gbl_ios.gbl_vision, "recognize", side_effect=[catch, card]),
+            # The second read is the fresh frame after the refusal, which the
+            # flick aims from.
+            patch.object(gbl_ios.gbl_vision, "recognize", side_effect=[catch, catch, card]),
             patch.object(gbl_ios, "wait", new=AsyncMock()),
             patch.object(gbl_ios, "open_excellent_thrower", return_value=thrower),
             patch.object(
@@ -719,8 +794,9 @@ class ExcellentRewardThrowTests(unittest.IsolatedAsyncioTestCase):
             artifacts=Path("reward-catch"),
         )
         with (
+            # catch, the fresh frame after the refusal, catch again, card.
             patch.object(
-                gbl_ios.gbl_vision, "recognize", side_effect=[catch, catch, card]
+                gbl_ios.gbl_vision, "recognize", side_effect=[catch, catch, catch, card]
             ),
             patch.object(gbl_ios, "wait", new=AsyncMock()),
             patch.object(gbl_ios, "open_excellent_thrower", return_value=thrower),
@@ -769,8 +845,9 @@ class ExcellentRewardThrowTests(unittest.IsolatedAsyncioTestCase):
         # Asked once, not once per read: the refusal is about this encounter.
         thrower.throw.assert_awaited_once()
         thrower.close.assert_called_once()
+        # Never walked away from (17 Dec 2026): the next call tries again.
         flee = gbl_ios.encounter_flee_point(device)
-        self.assertIn(flee, [call.args[0] for call in device.tap.await_args_list])
+        self.assertNotIn(flee, [call.args[0] for call in device.tap.await_args_list])
 
     async def test_a_set_paid_out_in_items_starts_no_stream(self) -> None:
         # Most sets pay out in dust and stardust.  Opening an MJPEG stream on
@@ -1183,11 +1260,12 @@ class AbandonedRewardEncounterTests(unittest.IsolatedAsyncioTestCase):
                 device, spend_balls=spend_balls)
         return result, throw
 
-    async def test_the_budget_ends_in_a_flee_not_a_return(self) -> None:
+    async def test_a_reward_is_never_fled_while_throwing(self) -> None:
         device = self.device()
         _result, throw = await self.run_encounter(device)
-        self.assertEqual(throw.await_count, gbl_ios.ENCOUNTER_THROWS)
-        device.tap.assert_awaited_with(gbl_ios.encounter_flee_point(device))
+        self.assertGreater(throw.await_count, gbl_ios.ENCOUNTER_THROWS)
+        self.assertNotIn(gbl_ios.encounter_flee_point(device),
+                         [call.args[0] for call in device.tap.await_args_list])
 
     async def test_a_given_up_encounter_is_never_paid_for_again(self) -> None:
         device = self.device()
@@ -1213,15 +1291,71 @@ class AbandonedRewardEncounterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(throw.await_count, 0)
         device.shell.assert_awaited_with("input keyevent KEYCODE_BACK")
 
-    def test_the_limit_stops_paying_after_the_first_surrender(self) -> None:
-        # The caller's arithmetic, stated plainly: one abandonment is enough.
-        self.assertEqual(gbl_ios.ABANDONED_ENCOUNTER_LIMIT, 1)
+    def test_the_limit_stops_paying_after_three_surrenders(self) -> None:
+        # A flee does not forfeit the reward, so the cap is per reward across
+        # re-entries: three tries of four balls, then the leg stops (26 Nov).
+        self.assertEqual(gbl_ios.ABANDONED_ENCOUNTER_LIMIT, 3)
         self.assertEqual(
             gbl.ABANDONED_ENCOUNTER_LIMIT, gbl_ios.ABANDONED_ENCOUNTER_LIMIT)
-        abandoned = 0
-        self.assertTrue(abandoned < gbl_ios.ABANDONED_ENCOUNTER_LIMIT)
-        abandoned += 1
-        self.assertFalse(abandoned < gbl_ios.ABANDONED_ENCOUNTER_LIMIT)
+
+    async def test_ios_reports_the_flee_to_its_caller(self) -> None:
+        device = self.device()
+        outcome: dict = {}
+        with (
+            patch.object(gbl_ios.gbl_vision, "recognize", return_value=[]),
+            patch.object(gbl_ios.gbl_vision, "gbl_card_visible", return_value=False),
+            patch.object(gbl_ios.gbl_vision, "encounter_plate", return_value=self.plate()),
+            patch.object(gbl_ios, "wait", AsyncMock()),
+            patch.object(gbl_ios, "open_excellent_thrower", MagicMock()),
+            patch.object(gbl_ios, "send_throw", AsyncMock(return_value=True)),
+        ):
+            await gbl_ios.take_reward_encounter(device, spend_balls=False, report=outcome)
+        self.assertTrue(outcome.get("fled"))
+
+    async def test_android_reports_the_flee_but_not_a_return_without_one(self) -> None:
+        device = SimpleNamespace(label="test-android", shell=AsyncMock(), config={})
+        cards = iter([False, True])
+        outcome: dict = {}
+        with (
+            patch.object(gbl, "read_screen", AsyncMock(return_value=frame())),
+            patch.object(gbl, "frame_image", MagicMock(return_value=Image.new("RGB", (720, 1600)))),
+            patch.object(gbl.gbl_vision, "recognize", return_value=[]),
+            patch.object(gbl.gbl_vision, "gbl_card_visible", side_effect=lambda _b: next(cards)),
+            patch.object(gbl.gbl_vision, "encounter_plate", return_value=self.plate()),
+            patch.object(gbl, "wait", AsyncMock()),
+            patch.object(gbl, "throw_ball", AsyncMock()),
+        ):
+            # Back on the card after the flee: still a flee, not a catch.
+            self.assertTrue(await gbl.take_reward_encounter(device, spend_balls=False, report=outcome))
+        self.assertTrue(outcome.get("fled"))
+        # The crash on the moto-g (26 Nov): the throw result is a local named
+        # `outcome`, so a flee after real throws must still report through `report`.
+        thrown: dict = {}
+        cards = iter([False] * gbl.ENCOUNTER_READS + [True])
+        with (
+            patch.object(gbl, "read_screen", AsyncMock(return_value=frame())),
+            patch.object(gbl, "frame_image", MagicMock(return_value=Image.new("RGB", (720, 1600)))),
+            patch.object(gbl.gbl_vision, "recognize", return_value=[]),
+            patch.object(gbl.gbl_vision, "gbl_card_visible", side_effect=lambda _b: next(cards)),
+            patch.object(gbl.gbl_vision, "encounter_plate", return_value=self.plate()),
+            patch.object(gbl, "wait", AsyncMock()),
+            patch.object(gbl, "throw_ball", AsyncMock(return_value=False)) as throw,
+        ):
+            await gbl.take_reward_encounter(device, report=thrown)
+        # No flee from a reward (user, 17 Dec 2026): it keeps throwing.
+        self.assertGreater(throw.await_count, gbl.ENCOUNTER_THROWS)
+        self.assertNotIn("fled", thrown)
+        # The first call (spend_balls=False) pressed BACK once; this one never did.
+        self.assertEqual(device.shell.await_count, 1)
+        quiet: dict = {}
+        with (
+            patch.object(gbl, "read_screen", AsyncMock(return_value=frame())),
+            patch.object(gbl, "frame_image", MagicMock(return_value=Image.new("RGB", (720, 1600)))),
+            patch.object(gbl.gbl_vision, "recognize", return_value=[]),
+            patch.object(gbl.gbl_vision, "gbl_card_visible", return_value=True),
+        ):
+            self.assertTrue(await gbl.take_reward_encounter(device, report=quiet))
+        self.assertNotIn("fled", quiet)
 
 
 class FastPhoneTimingTests(unittest.IsolatedAsyncioTestCase):
@@ -1693,6 +1827,7 @@ class ChargedLaunchTests(unittest.IsolatedAsyncioTestCase):
     async def test_ios_minigame_uses_dense_fresh_touch_gestures(self) -> None:
         device = type("FakeIOS", (), {})()
         device.viewport = {"width": 1000, "height": 2000}
+        device.label = "FakeIOS"
         device.trace_path = AsyncMock()
         with patch.object(gbl_ios, "wait", new=AsyncMock()):
             await gbl_ios.charged_minigame(device, seconds=0)
@@ -1712,6 +1847,7 @@ class ChargedLaunchTests(unittest.IsolatedAsyncioTestCase):
         """
         device = type("FakeIOS", (), {})()
         device.viewport = {"width": 1000, "height": 2000}
+        device.label = "FakeIOS"
         device.trace_path = AsyncMock()
         clock = iter([0.0] + [0.1 * step for step in range(1, 200)])
         with (
@@ -1725,6 +1861,242 @@ class ChargedLaunchTests(unittest.IsolatedAsyncioTestCase):
         # 4.5s of a 0.1s-per-gesture phone is far more than the six chunks a
         # single pass would have sent.
         self.assertGreater(device.trace_path.await_count, 6)
+
+    async def test_ios_minigame_never_starts_a_gesture_that_would_overrun(self) -> None:
+        """A slow gesture is not begun when it would sweep into the shield prompt.
+
+        The window went from 4.5s to 6s on 2 Dec (iPhones scored NICE on ~90%
+        of charged moves); the end must still hold on a phone whose gestures
+        take a second each.
+        """
+        device = type("FakeIOS", (), {})()
+        device.viewport = {"width": 1000, "height": 2000}
+        device.label = "FakeIOS"
+        now = [0.0]
+
+        async def slow_gesture(_points, _move_ms=None):
+            now[0] += 1.0
+
+        device.trace_path = AsyncMock(side_effect=slow_gesture)
+        with (
+            patch.object(gbl_ios, "wait", new=AsyncMock()),
+            patch.object(
+                gbl_ios.asyncio, "get_event_loop",
+                return_value=type("L", (), {"time": lambda self: now[0]})(),
+            ),
+        ):
+            await gbl_ios.charged_minigame(device, seconds=5.5)
+        self.assertGreaterEqual(device.trace_path.await_count, 2)
+        self.assertLessEqual(now[0], 5.5)
+
+    def test_ios_minigame_rows_are_walked_not_jumped(self) -> None:
+        """A full-width row in one move is two samples; the game pops nothing between.
+
+        2 Dec: both iPhones scored NICE on ~90% of charged moves with 55ms
+        single-move rows.  No step along a row may now exceed the waypoint gap.
+        """
+        segments = gbl.minigame_segments(440, 956)[:8]
+        path = gbl_ios.minigame_path(segments, 440)
+        gap = 440 * gbl_ios.MINIGAME_WAYPOINT_FRACTION
+        for a, b in zip(path, path[1:]):
+            self.assertLessEqual(math.hypot(b[0] - a[0], b[1] - a[1]), gap + 1)
+        # Every segment's end is still reached.
+        for _x1, _y1, x2, y2 in segments:
+            self.assertIn([x2, y2], path)
+
+    async def test_ios_minigame_sends_short_slices_that_join_up(self) -> None:
+        """WDA takes ~32ms a move whatever is asked, so a long path overran.
+
+        2 Dec: the SE spent 6.7s on one 211-point path, past the window.  Each
+        gesture is now a short slice, and each starts where the last lifted.
+        """
+        device = type("FakeIOS", (), {})()
+        device.viewport = {"width": 375, "height": 667}
+        device.label = "FakeIOS"
+        now = [0.0]
+
+        async def gesture(_points, _move_ms=None):
+            now[0] += 0.3
+
+        device.trace_path = AsyncMock(side_effect=gesture)
+        with (
+            patch.object(gbl_ios, "wait", new=AsyncMock()),
+            patch.object(
+                gbl_ios.asyncio, "get_event_loop",
+                return_value=type("L", (), {"time": lambda self: now[0]})(),
+            ),
+        ):
+            await gbl_ios.charged_minigame(device, seconds=3.0)
+        slices = [call.args[0] for call in device.trace_path.await_args_list]
+        self.assertGreaterEqual(len(slices), 2)
+        # Only the first, unmeasured slice is a short probe.
+        self.assertLessEqual(len(slices[0]), gbl_ios.MINIGAME_POINTS_PER_GESTURE)
+        for earlier, later in zip(slices, slices[1:]):
+            self.assertEqual(earlier[-1], later[0])
+        self.assertLessEqual(now[0], 3.0)
+
+    def setUp(self) -> None:
+        gbl_ios._SLICE_COSTS.clear()
+
+    async def run_costed_minigame(self, fixed: float, per_point: float, seconds: float = 6.0):
+        """A phone whose gestures cost a fixed overhead plus a per-point charge."""
+        device = type("FakeIOS", (), {})()
+        device.viewport = {"width": 375, "height": 667}
+        device.label = "CostedIOS"
+        now = [0.0]
+
+        async def gesture(points, _move_ms=None):
+            now[0] += fixed + per_point * len(points)
+
+        device.trace_path = AsyncMock(side_effect=gesture)
+        with (
+            patch.object(gbl_ios, "wait", new=AsyncMock()),
+            patch.object(
+                gbl_ios.asyncio, "get_event_loop",
+                return_value=type("L", (), {"time": lambda self: now[0]})(),
+            ),
+        ):
+            await gbl_ios.charged_minigame(device, seconds=seconds)
+        sizes = [len(call.args[0]) for call in device.trace_path.await_args_list]
+        return sizes, now[0]
+
+    async def test_ios_minigame_pays_the_gesture_overhead_less_often(self) -> None:
+        """3 Dec: the SE took ~1.95s a 15-point slice and graded NICE every time.
+
+        Its cost (about 0.9s a gesture plus 0.07s a point) is now learnt, so
+        later charged moves send longer slices, never past the window.
+        """
+        first, end = await self.run_costed_minigame(0.9, 0.07)
+        self.assertLessEqual(end, 6.0)
+        for _ in range(3):
+            sizes, end = await self.run_costed_minigame(0.9, 0.07)
+            self.assertLessEqual(end, 6.0)
+        # Old fixed slices walked 3 x 15 points; the learnt slices walk far more.
+        self.assertGreater(sum(sizes), 60)
+        self.assertLess(len(sizes), 3)
+
+    async def test_ios_minigame_slices_never_overrun_on_any_cost(self) -> None:
+        for fixed, per_point in ((0.0, 0.03), (0.5, 0.05), (1.4, 0.04), (0.2, 0.2)):
+            gbl_ios._SLICE_COSTS.clear()
+            for _ in range(4):
+                _sizes, end = await self.run_costed_minigame(fixed, per_point)
+                # The first, unmeasured probe is the only gesture allowed to
+                # start blind; every later one is proven to fit.
+                self.assertLessEqual(end, 6.0 + 1e-9, (fixed, per_point))
+
+    def test_move_time_is_cut_by_the_phones_measured_overhead(self) -> None:
+        """3 Dec: asked for 60ms, the SE took ~112ms a waypoint and graded NICE."""
+        self.assertEqual(gbl_ios.minigame_move_ms([]), gbl_ios.MINIGAME_MOVE_MS)
+        se = gbl_ios.minigame_move_ms([(51, 5.7, 60)])
+        self.assertEqual(se, gbl_ios.MINIGAME_MIN_MOVE_MS)
+        # A phone with no overhead keeps the full move time.
+        self.assertEqual(gbl_ios.minigame_move_ms([(50, 3.0, 60)]), 60)
+        # A modest overhead is taken off exactly.
+        self.assertEqual(gbl_ios.minigame_move_ms([(50, 3.5, 60)]), 50)
+
+    async def test_ios_minigame_walks_more_field_on_a_high_overhead_phone(self) -> None:
+        """Each move costs what was asked plus 52ms, as the SE measured."""
+        device = type("FakeIOS", (), {})()
+        device.viewport = {"width": 375, "height": 667}
+        device.label = "OverheadIOS"
+        now = [0.0]
+
+        async def gesture(points, move_ms=None):
+            now[0] += 0.3 + len(points) * ((move_ms or 60) / 1000 + 0.052)
+
+        device.trace_path = AsyncMock(side_effect=gesture)
+        covered = []
+        with (
+            patch.object(gbl_ios, "wait", new=AsyncMock()),
+            patch.object(
+                gbl_ios.asyncio, "get_event_loop",
+                return_value=type("L", (), {"time": lambda self: now[0]})(),
+            ),
+        ):
+            for _ in range(4):
+                device.trace_path.reset_mock()
+                now[0] = 0.0
+                await gbl_ios.charged_minigame(device, seconds=6.0)
+                self.assertLessEqual(now[0], 6.0)
+                covered.append(sum(len(c.args[0]) for c in device.trace_path.await_args_list))
+        # The fixed 60ms moves managed about 45 points; the tuned ones far more.
+        self.assertGreater(covered[-1], 75)
+
+    def test_affordable_points_uses_only_bounds_that_hold(self) -> None:
+        # 15 points in 1.5s bounds 15+ point slices at 0.1s a point.
+        self.assertEqual(gbl_ios.affordable_points([(15, 1.5)], 4.0), 40)
+        # Too little time for even the measured size: nothing is proven.
+        self.assertEqual(gbl_ios.affordable_points([(15, 1.5)], 1.0), 0)
+        self.assertEqual(gbl_ios.affordable_points([], 6.0), 0)
+
+    async def test_ios_charged_grade_is_read_again_when_the_banner_is_missed(self) -> None:
+        device = type("FakeIOS", (), {})()
+        device.label = "FakeIOS"
+        device.screenshot = AsyncMock(return_value=Image.new("RGB", (750, 1334)))
+        reads = iter([[], [gbl_vision.OCRBox("GREAT!", 1.0, 0, 0, 100, 20)]])
+        with patch.object(gbl_ios.gbl_vision, "recognize", side_effect=lambda _i: next(reads)):
+            self.assertEqual(await gbl_ios.read_charged_rating(device), "GREAT")
+        device.screenshot = AsyncMock(return_value=Image.new("RGB", (750, 1334)))
+        with patch.object(gbl_ios.gbl_vision, "recognize", return_value=[]):
+            self.assertIsNone(await gbl_ios.read_charged_rating(device))
+        self.assertEqual(device.screenshot.await_count, gbl_ios.RATING_READS)
+
+    def ios_launch_device(self):
+        device = type("FakeIOS", (), {})()
+        device.viewport = {"width": 440, "height": 956}
+        device.label = "FakeIOS"
+        device.tap = AsyncMock()
+        return device
+
+    async def test_ios_launch_is_proven_by_dark_buttons_when_the_caption_is_missed(self) -> None:
+        """2 Dec: a missed GET READY read called a real launch a miss.
+
+        The minigame then got no sweep at all (four bubbles popped by fast
+        taps in a Kyogre battle), so the buttons going dark is proof too.
+        """
+        device = self.ios_launch_device()
+        image = Image.new("RGB", (1320, 2868))
+        with (
+            patch.object(gbl_ios, "wait", new=AsyncMock()),
+            patch.object(gbl_ios, "read_charged_prompt",
+                         AsyncMock(return_value=(None, image))),
+            patch.object(gbl_ios, "find_shield_point", return_value=None),
+            patch.object(gbl_ios.android_gbl, "charged_move_ready", return_value=False),
+        ):
+            launched, attempts = await gbl_ios.launch_charged_move(
+                device, target_point=[220, 856])
+        self.assertTrue(launched)
+        self.assertEqual(attempts, 1)
+        device.tap.assert_awaited_once()
+
+    async def test_ios_launch_is_not_proven_by_a_shield_prompt_hiding_the_buttons(self) -> None:
+        device = self.ios_launch_device()
+        image = Image.new("RGB", (1320, 2868))
+        with (
+            patch.object(gbl_ios, "wait", new=AsyncMock()),
+            patch.object(gbl_ios, "read_charged_prompt",
+                         AsyncMock(return_value=(None, image))),
+            patch.object(gbl_ios, "find_shield_point", return_value=[660, 2300]),
+            patch.object(gbl_ios.android_gbl, "charged_move_ready", return_value=False),
+        ):
+            launched, _attempts = await gbl_ios.launch_charged_move(
+                device, target_point=[220, 856])
+        self.assertFalse(launched)
+
+    async def test_ios_launch_is_not_proven_while_the_button_is_still_lit(self) -> None:
+        device = self.ios_launch_device()
+        image = Image.new("RGB", (1320, 2868))
+        with (
+            patch.object(gbl_ios, "wait", new=AsyncMock()),
+            patch.object(gbl_ios, "read_charged_prompt",
+                         AsyncMock(return_value=(None, image))),
+            patch.object(gbl_ios, "find_shield_point", return_value=None),
+            patch.object(gbl_ios.android_gbl, "charged_move_ready", return_value=True),
+        ):
+            launched, attempts = await gbl_ios.launch_charged_move(
+                device, target_point=[220, 856])
+        self.assertFalse(launched)
+        self.assertEqual(attempts, gbl.CHARGED_LAUNCH_ATTEMPTS)
 
     async def test_ios_minigame_does_not_wait_for_the_swipe_prompt(self) -> None:
         """Coverage starts on the tap: reading the prompt cost the field.
@@ -4001,4 +4373,219 @@ class HighFlyingEncounterTests(unittest.IsolatedAsyncioTestCase):
             patch.object(gbl_ios, "send_throw", AsyncMock(return_value=True)) as throw,
         ):
             await gbl_ios.take_reward_encounter(device)
-        self.assertEqual(throw.await_count, gbl_ios.ENCOUNTER_THROWS)
+        self.assertGreater(throw.await_count, gbl_ios.ENCOUNTER_THROWS)
+
+
+class StartupModalAndBackdropTests(unittest.IsolatedAsyncioTestCase):
+    """Safety warning, Continue Party Play?, teal backdrop rejection, and battle-header re-arming."""
+
+    @staticmethod
+    def box(text, cx, cy, width=220, height=44):
+        return gbl_vision.OCRBox(text, 1.0, cx - width // 2, cy - height // 2, width, height)
+
+    @staticmethod
+    def profile():
+        return gbl_strategy.StrategyProfile(
+            gbl_strategy.BattleTeam(
+                (team_member('Noctowl'), team_member('Lanturn'), team_member('Whiscash'))
+            )
+        )
+
+    def test_party_play_rejoin_point_only_returns_rejoin_never_leave(self) -> None:
+        boxes = [
+            self.box("Continue Party Play?", 360, 615),
+            self.box("You can rejoin your party and continue", 360, 706),
+            self.box("REJOIN PARTY", 360, 871),
+            self.box("LEAVE PARTY", 361, 991),
+        ]
+        self.assertTrue(gbl_vision.party_play_prompt_visible(boxes))
+        self.assertEqual(gbl_vision.party_play_rejoin_point(boxes), [360, 871])
+
+        leave_only = [
+            self.box("Continue Party Play?", 360, 615),
+            self.box("LEAVE PARTY", 361, 991),
+        ]
+        self.assertTrue(gbl_vision.party_play_prompt_visible(leave_only))
+        self.assertIsNone(gbl_vision.party_play_rejoin_point(leave_only))
+
+    def test_teal_result_ready_low_disc_rejects_full_screen_modal_gradient(self) -> None:
+        f = frame(width=720, height=1600, background=(46, 118, 122))
+        put(f, 0.06, 0.94, 0.32, 0.67, WHITE)
+        self.assertFalse(gbl.teal_result_ready(as_frame(f), low_disc=True))
+
+    async def test_android_smart_screen_state_handles_safety_notice_over_scroll_back(self) -> None:
+        # Two tall white bands + green OK pill look like scroll_back to shape detection.
+        f = frame(width=720, height=1600, background=(46, 118, 122))
+        put(f, 0.06, 0.94, 0.28, 0.53, WHITE)
+        put(f, 0.06, 0.94, 0.54, 0.80, WHITE)
+        pill(f, y0f=0.70, y1f=0.76, x0f=0.22, x1f=0.78)
+        raw = as_frame(f)
+        self.assertEqual(gbl.read_screen_state(raw)[0], "scroll_back")
+        boxes = [
+            self.box("Stay Aware of Your Surroundings", 360, 853),
+            self.box("OK", 359, 1165, width=60, height=32),
+        ]
+        with patch.object(gbl.gbl_vision, "recognize", return_value=boxes):
+            state, point, label, _ = await gbl.smart_screen_state(
+                raw, self.profile(), probe_unknown=True
+            )
+        self.assertEqual(state, "safety_notice")
+        self.assertEqual(point, [359, 1165])
+        self.assertEqual(label, "ok")
+
+    async def test_android_and_ios_smart_screen_state_handle_continue_party_play(self) -> None:
+        f = frame(width=720, height=1600, background=(46, 118, 122))
+        put(f, 0.06, 0.94, 0.32, 0.67, WHITE)
+        pill(f, y0f=0.51, y1f=0.57, x0f=0.22, x1f=0.78)
+        raw = as_frame(f)
+        image = gbl.frame_image(raw)
+        boxes = [
+            self.box("Continue Party Play?", 355, 615),
+            self.box("You can rejoin your party and continue", 335, 706),
+            self.box("REJOIN PARTY", 360, 871),
+            self.box("LEAVE PARTY", 361, 991),
+        ]
+        profile = self.profile()
+        with patch.object(gbl_vision, "recognize", return_value=boxes):
+            a_state, a_pt, a_lbl, _ = await gbl.smart_screen_state(raw, profile, probe_unknown=True)
+            i_state, i_pt, i_lbl, _ = await gbl_ios.smart_screen_state(image, profile, probe_unknown=True)
+        self.assertEqual((a_state, a_pt, a_lbl), ("party_play", [360, 871], "rejoin party"))
+        self.assertEqual((i_state, i_pt, i_lbl), ("party_play", [360, 871], "rejoin party"))
+
+    async def test_android_play_device_taps_rejoin_party_instead_of_restarting(self) -> None:
+        modal = frame(width=720, height=1600, background=(46, 118, 122))
+        put(modal, 0.06, 0.94, 0.32, 0.67, WHITE)
+        pill(modal, y0f=0.51, y1f=0.57, x0f=0.22, x1f=0.78)
+        raw_modal = as_frame(modal)
+        boxes = [
+            self.box("Continue Party Play?", 355, 615),
+            self.box("REJOIN PARTY", 360, 871),
+            self.box("LEAVE PARTY", 361, 991),
+        ]
+        taps: list[list[int]] = []
+        stop = RuntimeError("tapped rejoin")
+
+        async def fake_tap(_device, point):
+            taps.append(point)
+            raise stop
+
+        device = SimpleNamespace(label="sample-android-a", config={"GBL_MOVE_BTN": [360, 1200]})
+        with (
+            patch.object(gbl, "read_screen", AsyncMock(return_value=raw_modal)),
+            patch.object(gbl.gbl_vision, "recognize", return_value=boxes),
+            patch.object(gbl, "tap", side_effect=fake_tap),
+            patch.object(gbl, "wait", AsyncMock()),
+            patch.object(gbl, "restart_game", AsyncMock()) as restart,
+        ):
+            with self.assertRaises(RuntimeError):
+                await gbl.play_device(device, 1, self.profile())
+        self.assertEqual(taps, [[360, 871]])
+        restart.assert_not_awaited()
+
+    async def test_android_play_device_rearms_from_battle_header_crop(self) -> None:
+        raw = as_frame(frame(width=1080, height=2412, background=(60, 90, 50)))
+        header_boxes = [
+            self.box("CP 1352", 364, 180, width=140, height=36),
+            self.box("CP 1369", 718, 180, width=140, height=36),
+        ]
+        stop = RuntimeError("attacked after rearm")
+        reads = 0
+
+        async def fake_read(_device):
+            nonlocal reads
+            reads += 1
+            return raw
+
+        def fake_recognize(_image, crop=None):
+            if crop is not None:
+                return header_boxes
+            return [self.box("CP 1369", 715, 182, width=140, height=36)]
+
+        device = SimpleNamespace(label="sample-android-b", config={"GBL_MOVE_BTN": [540, 1800]})
+        with (
+            patch.object(gbl, "read_screen", side_effect=fake_read),
+            patch.object(gbl.gbl_vision, "recognize", side_effect=fake_recognize),
+            patch.object(gbl, "recover_to_gbl", AsyncMock()),
+            patch.object(gbl, "fast_attack", AsyncMock(side_effect=stop)) as burst,
+            patch.object(gbl, "wait", AsyncMock()),
+            patch.object(gbl.gbl_home_recovery, "on_map", return_value=False),
+            patch.object(gbl.gbl_home_recovery, "main_menu_open", return_value=False),
+        ):
+            with self.assertRaises(RuntimeError):
+                await gbl.play_device(device, 1, self.profile())
+        burst.assert_awaited()
+        self.assertLessEqual(reads, 4)
+
+    async def test_android_play_device_dismisses_goplus_pairing_dialog(self) -> None:
+        modal = frame(width=720, height=1600, background=(120, 120, 120))
+        put(modal, 0.06, 0.94, 0.43, 0.61, WHITE)
+        raw_modal = as_frame(modal)
+        boxes = [
+            self.box("Pair with Pokemon GO Plus?", 350, 760),
+            self.box("Cancel", 480, 920, width=80, height=40),
+            self.box("Pair", 595, 920, width=60, height=40),
+        ]
+        taps: list[list[int]] = []
+        stop = RuntimeError("tapped cancel")
+
+        async def fake_tap(_device, point):
+            taps.append(point)
+            raise stop
+
+        device = SimpleNamespace(label="moto-g", config={"GBL_MOVE_BTN": [360, 1200]})
+        with (
+            patch.object(gbl, "read_screen", AsyncMock(return_value=raw_modal)),
+            patch.object(gbl.gbl_vision, "recognize", return_value=boxes),
+            patch.object(gbl, "tap", side_effect=fake_tap),
+            patch.object(gbl, "wait", AsyncMock()),
+        ):
+            with self.assertRaises(RuntimeError):
+                await gbl.play_device(device, 1, self.profile())
+        self.assertEqual(taps, [[480, 920]])
+
+    async def test_picker_snapshot_dismisses_goplus_pairing_dialog_before_guard(self) -> None:
+        raw_modal = as_frame(frame(width=720, height=1600, background=(120, 120, 120)))
+        raw_picker = as_frame(frame(width=720, height=1600, background=(240, 248, 240)))
+        modal_boxes = [
+            self.box("CANCEL", 140, 1470, width=140, height=40),
+            self.box("DONE", 460, 1470, width=140, height=40),
+            self.box("Pair with Pokemon GO Plus?", 350, 760),
+            self.box("Cancel", 480, 920, width=80, height=40),
+            self.box("Pair", 595, 920, width=60, height=40),
+        ]
+        picker_boxes = [
+            self.box("TAGS", 200, 90, width=100, height=30),
+            self.box("POKÉMON", 520, 90, width=140, height=30),
+            self.box("CANCEL", 140, 1470, width=140, height=40),
+            self.box("DONE", 460, 1470, width=140, height=40),
+        ]
+        taps: list[list[int]] = []
+
+        async def fake_tap(_device, point):
+            taps.append(point)
+
+        device = SimpleNamespace(label="moto-g", config={"GBL_MOVE_BTN": [360, 1200]})
+        with (
+            patch.object(gbl, "read_screen", AsyncMock(side_effect=[raw_modal, raw_picker])),
+            patch.object(gbl.gbl_vision, "recognize", side_effect=[modal_boxes, picker_boxes]),
+            patch.object(gbl, "tap", side_effect=fake_tap),
+            patch.object(gbl, "wait", AsyncMock()),
+        ):
+            got_frame, got_boxes = await gbl.picker_snapshot(device)
+        self.assertIs(got_frame, raw_picker)
+        self.assertEqual(got_boxes, picker_boxes)
+        self.assertEqual(taps, [[480, 920]])
+
+
+class TrainerLevelUpTests(unittest.TestCase):
+    def test_level_up_page_is_claimed_and_is_not_a_catch_summary(self):
+        from sources.gbl_vision import OCRBox, catch_summary_visible, trainer_level_up_point
+        boxes = [OCRBox(t, 1.0, 100, y, 300, 40) for t, y in (
+            ("LEVEL", 700), ("22", 1000), ("POKEMON", 1540), ("CAUGHT", 1580), ("POKÉSTOPS", 1540),
+            ("VISITED", 1580), ("TOTAL KM", 1540), ("EXPLORED", 1580), ("CLAIM REWARDS", 2060), ("~ SHARE", 2240))]
+        self.assertEqual(trainer_level_up_point(boxes), [250, 2080])
+        self.assertFalse(catch_summary_visible(boxes))
+        # The real catch summary still reads as one.
+        summary = [OCRBox(t, 1.0, 100, y, 300, 40) for t, y in (("POKEMON CAUGHT", 800), ("TOTAL", 900), ("XP", 950), ("OK", 1600))]
+        self.assertIsNone(trainer_level_up_point(summary))
+        self.assertTrue(catch_summary_visible(summary))

@@ -196,6 +196,7 @@ class EnderFavoritesTests(unittest.TestCase):
             import json
             async def collect_payload(data):
                 payloads.append(json.loads(data))
+                return b"", None
             return SimpleNamespace(communicate=collect_payload,returncode=0)
         snapshot = {"handsets":{device:{"account":account,"favorites":{"SafeTrash":{"term":"!#&25"}}}}}
         with patch.object(inv,"load",return_value=snapshot), patch.object(storage_review,"load_policy",side_effect=AssertionError), \

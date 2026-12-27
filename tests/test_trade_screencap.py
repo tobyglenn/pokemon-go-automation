@@ -3,6 +3,7 @@ from __future__ import annotations
 from tests import support as _test_support
 
 import asyncio
+import io
 from pathlib import Path
 import struct
 import tempfile
@@ -12,12 +13,20 @@ from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
+from sources import android_common
 from sources import trade_android as trade
 
 
 def framebuffer(width: int = 4, height: int = 2) -> bytes:
     """A screencap's stdout: a 16 byte RGBA_8888 header, then the pixels."""
     return struct.pack('<IIII', width, height, 1, 0) + bytes(width * height * 4)
+
+
+def png_frame(width: int = 4, height: int = 2) -> bytes:
+    """The same screen as a PNG, the fallback a sick USB link needs."""
+    buffer = io.BytesIO()
+    Image.new('RGBA', (width, height), (0, 0, 0, 255)).save(buffer, format='PNG')
+    return buffer.getvalue()
 
 
 class WedgedProc:
@@ -50,6 +59,20 @@ class ScreencapTimeoutTests(unittest.IsolatedAsyncioTestCase):
             patcher = patch.object(trade, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # The PNG fallback is one attempt here, so the test counts the reads
+        # it means to count rather than the retries of a phone that is away.
+        for name, value in (('PNG_ATTEMPTS', 1), ('PNG_RETRY_SECONDS', 0)):
+            patcher = patch.object(android_common, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # A phone marked as needing PNG captures stays marked for the run, so
+        # each test starts from a clean sheet -- on disk as well as in memory.
+        android_common._COMPRESSED_SCREENS.clear()
+        self.addCleanup(android_common._COMPRESSED_SCREENS.clear)
+        try:
+            android_common._png_marker("test-serial").unlink()
+        except OSError:
+            pass
 
     async def test_wedged_screencap_is_killed_rather_than_waited_on(self) -> None:
         procs = []
@@ -60,11 +83,13 @@ class ScreencapTimeoutTests(unittest.IsolatedAsyncioTestCase):
 
         with patch('asyncio.create_subprocess_exec', spawn):
             self.assertIsNone(await trade.screencap_raw(self.device))
-        self.assertEqual(len(procs), trade.SCREENCAP_ATTEMPTS)
+        # Every attempt is tried in raw form and then as a PNG, and every
+        # child is killed rather than waited on.
+        self.assertEqual(len(procs), trade.SCREENCAP_ATTEMPTS * 2)
         self.assertTrue(all(proc.killed for proc in procs))
 
     async def test_retry_after_a_wedge_returns_the_frame(self) -> None:
-        procs = [WedgedProc(), DoneProc(framebuffer())]
+        procs = [WedgedProc(), DoneProc(png_frame())]
 
         async def spawn(*args, **kwargs):
             return procs.pop(0)
@@ -72,11 +97,11 @@ class ScreencapTimeoutTests(unittest.IsolatedAsyncioTestCase):
         with patch('asyncio.create_subprocess_exec', spawn):
             frame = await trade.screencap_raw(self.device)
         self.assertIsNotNone(frame)
-        self.assertEqual(frame[:3], (4, 2, 16))
+        self.assertEqual(frame[:2], (4, 2))
         self.assertEqual(procs, [])
 
     async def test_truncated_read_is_retried(self) -> None:
-        procs = [DoneProc(framebuffer()[:20]), DoneProc(framebuffer())]
+        procs = [DoneProc(framebuffer()[:20]), DoneProc(png_frame())]
 
         async def spawn(*args, **kwargs):
             return procs.pop(0)
@@ -84,6 +109,7 @@ class ScreencapTimeoutTests(unittest.IsolatedAsyncioTestCase):
         with patch('asyncio.create_subprocess_exec', spawn):
             frame = await trade.screencap_raw(self.device)
         self.assertIsNotNone(frame)
+        self.assertEqual(frame[:2], (4, 2))
         self.assertEqual(procs, [])
 
 

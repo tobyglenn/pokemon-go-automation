@@ -40,6 +40,10 @@ CARD_FIRST_WAIT = 8.0
 # throw.  The plate rides with the Pokemon and can be missed on one frame, but
 # every look is an OCR pass in front of a waiting throw.
 PLATE = re.compile(r"\bcp ?\d+\b")
+# When a Pokemon drifts to the right edge, the digits after "CP" clip off the
+# frame (`Munna / CP`), leaving only "CP" near the right margin.
+CLIPPED_PLATE = re.compile(r"(?:^|\s)cp$")
+CLIPPED_RIGHT_MARGIN = 0.85
 PLATE_READS = 3
 PLATE_POLL = 0.6
 ENCOUNTER_OPEN_READS = 3
@@ -299,22 +303,38 @@ async def read_legendary(device: Any, reads: int) -> tuple[bool, str | None]:
     return named, legendary
 
 
-def plate_point(boxes: list[Any], scale: float) -> tuple[int, int] | None:
+def _plate_box(boxes: list[Any], frame_width: int | None = None) -> Any | None:
+    cp_box = next(
+        (
+            box
+            for box in boxes
+            if box.confidence >= OCR_CONFIDENCE
+            and gbl_vision.encounter_plate_text(box.text)
+        ),
+        None,
+    )
+    if cp_box is not None or frame_width is None or frame_width <= 0:
+        return cp_box
+    return next(
+        (
+            box
+            for box in boxes
+            if box.confidence >= OCR_CONFIDENCE
+            and CLIPPED_PLATE.search(gbl_vision.normalize(box.text))
+            and (getattr(box, "x", 0) + getattr(box, "width", 0)) >= frame_width * CLIPPED_RIGHT_MARGIN
+        ),
+        None,
+    )
+
+
+def plate_point(boxes: list[Any], scale: float, frame_width: int | None = None) -> tuple[int, int] | None:
     """Middle of the name plate, in full-frame pixels, or None.
 
     The plate sits just above the Pokemon and follows it across the screen, so
     its middle is where the Pokemon is standing.  The plate is read as one box
     or as the name and "CP 343" apart, so every box on the CP box's line counts.
     """
-    cp_box = next(
-        (
-            box
-            for box in boxes
-            if box.confidence >= OCR_CONFIDENCE
-            and PLATE.search(gbl_vision.normalize(box.text))
-        ),
-        None,
-    )
+    cp_box = _plate_box(boxes, frame_width)
     if cp_box is None:
         return None
     cp_center_y = getattr(cp_box, "center_y", getattr(cp_box, "cy", 0))
@@ -353,9 +373,9 @@ async def read_plate(
             boxes = await asyncio.to_thread(gbl_vision.recognize, source)
         except gbl_vision.VisionOCRError:
             continue
-        texts = [box.text for box in boxes if box.confidence >= OCR_CONFIDENCE]
-        if any(PLATE.search(gbl_vision.normalize(text)) for text in texts):
-            return True, legendary_pokemon.legendary_named(texts), plate_point(boxes, scale)
+        if _plate_box(boxes, source.width) is not None:
+            texts = [box.text for box in boxes if box.confidence >= OCR_CONFIDENCE]
+            return True, legendary_pokemon.legendary_named(texts), plate_point(boxes, scale, source.width)
     return False, None, None
 
 
@@ -496,6 +516,16 @@ async def run_device(
                     caught += 1
                     failures = 0
                     continue
+                failures += 1
+                await clear_catch_screens(device, cycle_dir)
+                if failures >= args.max_failures:
+                    print(
+                        f"[{device.label}] Gave up after {failures} encounters in a row "
+                        f"that did not finish; {caught} caught"
+                    )
+                    return 1
+                print(f"[{device.label}] Retrying (failure {failures} of {args.max_failures})")
+                continue
             print(
                 f"[{device.label}] No award card within "
                 f"{max(args.card_wait, patience):g}s; queue finished after {caught} caught"

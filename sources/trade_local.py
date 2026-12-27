@@ -28,11 +28,13 @@ from PIL import Image
 
 from . import config_paths, gbl_vision, trade_approval, trade_history
 from .gbl_home_recovery import GAME_PACKAGE, on_map
-from .starter import Phone, StepFailed, close_button, find_box, walk_to_friends
+from .starter import (
+    LocationUnavailable, Phone, StepFailed, close_button, find_box, location_unavailable, walk_to_friends,
+)
 
 OCRBox = gbl_vision.OCRBox
 NORMAL_PRICE = 100
-POLL = 1.0
+POLL = 0.35
 # The gift card a friend's row opens: its X sits under OPEN, mid-screen.
 GIFT_CLOSE = (0.5, 0.923)
 # XXS/XXL "New Weight Record" / "New Height Record" banner X on the post-trade card.
@@ -47,6 +49,14 @@ IOS_DONE = (0.735, 0.600)   # the check beside the iPhone's text box
 
 class TradeRefused(StepFailed):
     """The pair stopped before CONFIRM, on purpose."""
+
+
+class TradePriceRefused(TradeRefused):
+    """The pair's shared Stardust quote was outside the allowed trade price."""
+
+
+class TradeWarningRefused(TradeRefused):
+    """A selected Pokémon would lose an investment or showed another warning."""
 
 
 class LuckyAvailable(StepFailed):
@@ -67,11 +77,28 @@ class DailyLimit(TradeOver):
 
 
 class TradeOutcomeUnknown(RuntimeError):
-    """Both phones must be reconciled before another exchange involving either."""
+    """Both phones must be reconciled before another exchange involving either.
+
+    When neither phone read a result, `searches` names, per phone, the storage
+    search that would find the Pokémon it was to receive, and `reservation`
+    is the open marker; see priority_trade's verification.
+    """
+
+    searches: dict[str, str] | None = None
+    reservation = None
 
 
 class TradeCancelled(StepFailed):
     """The game explicitly reported an expired or cancelled trade."""
+
+
+class TradeExpired(TradeCancelled):
+    """The trade expired before confirmation, on the named handset."""
+
+    def __init__(self, side: str, *, repeated: bool = False):
+        self.side = side
+        self.repeated = repeated
+        super().__init__(f"{side}: the trade expired before confirmation")
 
 
 @dataclass(frozen=True)
@@ -79,6 +106,7 @@ class TradeReceipt:
     screenshot: Path
     label: str | None
     lucky: bool | None
+    cp: str | None = None
 
 
 def _receipt_fields(image: Image.Image, boxes: list[OCRBox]) -> tuple[str, str | None, bool | None] | None:
@@ -103,15 +131,104 @@ def _receipt_fields(image: Image.Image, boxes: list[OCRBox]) -> tuple[str, str |
     return cp.text if cp else hp.text, label, lucky_result
 
 
+def _offer_names(image: Image.Image, boxes: list[OCRBox]) -> tuple[str | None, ...]:
+    """The species name drawn above each CP range of the confirmation sheet, in range order."""
+    ranges = sorted((b for b in boxes if re.fullmatch(r"cp\s*\d+(?:\s*[-–—]\s*\d+)?", b.text.strip(), re.I)),
+                    key=lambda b: b.center_y)
+    names = []
+    for cp in ranges:
+        above = [b for b in boxes if 0 < cp.center_y - b.center_y < image.height * 0.06
+                 and abs(b.x - cp.x) < image.width * 0.12]
+        words = [re.sub(r"[^a-z]", "", b.text.split()[0].casefold()) for b in above if b.text.split()]
+        word = next((w for w in reversed(words) if len(w) >= 3 and w not in {"cp", "hp"}), None)
+        names.append(word)
+    return tuple(names)
+
+
+def received_search(names: Sequence[str | None] | None, signature: tuple | None) -> str | None:
+    """The storage search that finds the Pokémon this phone was to receive (first on its sheet)."""
+    if not names or signature is None or not names[0]:
+        return None
+    bounds = _cp_bounds(signature[0][0])
+    if bounds is None:
+        return None
+    low, high = bounds
+    return f"{names[0]}&cp{low}-{high}&traded" if low != high else f"{names[0]}&cp{low}&traded"
+
+
+def _cp_bounds(text: str) -> tuple[int, int] | None:
+    values = [int(v) for v in re.findall(r"\d+", text)]
+    if len(values) == 1:
+        return values[0], values[0]
+    if len(values) == 2 and values[0] <= values[1]:
+        return values[0], values[1]
+    return None
+
+
+def receipt_matches_offer(receipt: TradeReceipt, signature: tuple | None) -> bool:
+    """Whether a receipt's CP lies in the range this phone was offered.
+
+    The confirmation sheet puts the partner's Pokémon, the one this phone
+    receives, first: on 6 Dec 2026 the SE's sheet read ("cp 729 848",
+    "cp 331 387"), the Moto G's the reverse, and the SE received the Moto G's
+    Snubbull at CP 768.
+    """
+    if signature is None or not receipt.cp:
+        return False
+    bounds = _cp_bounds(signature[0][0])
+    match = re.fullmatch(r"\W*cp\s*(\d+)\W*", receipt.cp.strip(), re.I)
+    return bounds is not None and match is not None and bounds[0] <= int(match.group(1)) <= bounds[1]
+
+
+def _cancel_contradicted(results: Sequence, receipts: dict[str, TradeReceipt],
+                         signatures: dict[str, tuple | None]) -> bool:
+    """A phone said "cancelled" after CONFIRM, but its partner holds the Pokémon.
+
+    A trade completes on both accounts or on neither. The SE received the Moto
+    G's Snubbull (CP 768, inside the offered 729-848) while the Moto G's
+    screen read as a cancelled trade; demanding manual reconciliation took
+    both phones out for the rest of the evening (6 Dec 2026, 17:13). A deliberate
+    NO, the daily limit or an unreadable result still needs reconciliation.
+    """
+    failures = [r for r in results if isinstance(r, BaseException)]
+    return (bool(receipts) and bool(failures)
+            and all(type(r) is TradeCancelled for r in failures)
+            and all(receipt_matches_offer(receipt, signatures.get(name))
+                    for name, receipt in receipts.items()))
+
+
 def _offer_signature(image: Image.Image, boxes: list[OCRBox]) -> tuple | None:
     # Both CP ranges, in their on-screen order, distinguish one exchange from
-    # a different offer with the same discounted price.
-    ranges = tuple(norm(b.text) for b in sorted(boxes, key=lambda b: b.center_y)
-                   if re.fullmatch(r"cp\s*\d+\s*[-–—]\s*\d+", b.text.strip(), re.I))
+    # a different offer with the same discounted price. A Pokémon at the CP 10
+    # floor shows one value, "CP 10", not a range: the OnePlus's Diglett failed
+    # every confirmation on 5 Dec until this accepted it.
+    def offer_range(text: str) -> str | None:
+        value = text.strip()
+        with_cp = re.fullmatch(r"cp\s*\d+(?:\s*[-–—]\s*\d+)?", value, re.I)
+        # The partner card's CP label can be dropped by OCR ("661 - 819" on
+        # the OnePlus, 14 Dec); the range itself still identifies the offer.
+        without_cp = re.fullmatch(r"\d+\s*[-–—]\s*\d+", value)
+        if not (with_cp or without_cp):
+            return None
+        return re.sub(r"^cp\s+", "", norm(value))
+
+    ranges = tuple(r for b in sorted(boxes, key=lambda b: b.center_y)
+                   if (r := offer_range(b.text)) is not None)
     cost = price(image, boxes)
     if len(ranges) != 2 or cost is None or lucky(boxes) or trade_warning(boxes):
         return None
     return ranges, cost, special(boxes)
+
+
+async def _confirmation_boxes(phone: Phone, image: Image.Image, boxes: list[OCRBox]) -> list[OCRBox]:
+    """Use coordinator OCR when a peer's confirmation frame omitted a price or range."""
+    target = getattr(phone, "target", None)
+    if (getattr(target, "read_screen", None) is not None and confirm_screen(image, boxes)
+            and _offer_signature(image, boxes) is None and not (lucky(boxes) or trade_warning(boxes))):
+        local = await asyncio.to_thread(gbl_vision.recognize, image)
+        if confirm_screen(image, local) and _offer_signature(image, local) is not None:
+            return local
+    return boxes
 
 
 def _pending_files(names: Sequence[str]) -> list[Path]:
@@ -136,10 +253,13 @@ def norm(text: str) -> str:
 
 
 async def settle(phone: Phone, predicate: Callable[[Image.Image, list[OCRBox]], bool],
-                 timeout: float = 15.0) -> tuple[bool, Image.Image, list[OCRBox]]:
+                 timeout: float = 15.0, *,
+                 read: Callable[[], Awaitable[tuple[Image.Image, list[OCRBox]]]] | None = None,
+                 ) -> tuple[bool, Image.Image, list[OCRBox]]:
     deadline = time.monotonic() + timeout
+    read = phone.read if read is None else read
     while True:
-        image, boxes = await phone.read()
+        image, boxes = await read()
         if predicate(image, boxes):
             return True, image, boxes
         notice = gbl_vision.safety_notice_point(boxes, image)
@@ -155,7 +275,14 @@ async def settle(phone: Phone, predicate: Callable[[Image.Image, list[OCRBox]], 
 
 # --- typing -------------------------------------------------------------------------
 
+def forget_applied_search(phone: Phone) -> None:
+    """Typing anything into a search field ends the picker's remembered search."""
+    with contextlib.suppress(AttributeError):
+        phone._applied_picker_term = None
+
+
 async def type_text(phone: Phone, text: str) -> None:
+    forget_applied_search(phone)
     if phone.ios:
         dev = phone.target.device
         if hasattr(dev, "wda_keys"):
@@ -219,19 +346,19 @@ async def submit(phone: Phone) -> None:
                 for btn in await asyncio.to_thread(dev.driver.find_elements, AppiumBy.ACCESSIBILITY_ID, "Done"):
                     if await asyncio.to_thread(btn.is_displayed):
                         await asyncio.to_thread(btn.click)
-                        await asyncio.sleep(2)
+                        await asyncio.sleep(0.6)
                         return
         # The game's native text box has a blue check beside it; that, not a
         # newline, closes the keyboard (ios-one, 375x667: 246, 400).
         for _ in range(3):
-            await asyncio.sleep(1.2)   # pressed while the keys were still landing, it did nothing
+            await asyncio.sleep(0.8)   # pressed while the keys were still landing, it did nothing
             if not await phone.ios_keyboard():
                 break
             image = await phone.look()
             await phone.tap([int(image.width * IOS_DONE[0]), int(image.height * IOS_DONE[1])], image)
     else:
         await asyncio.to_thread(phone.target._adb, "shell", "input keyevent 66")
-    await asyncio.sleep(2)
+    await asyncio.sleep(0.6)
 
 
 # --- who is who ---------------------------------------------------------------------
@@ -256,9 +383,23 @@ def _clean_name(name: str) -> str:
     return name.replace("|", "l")
 
 
+# Vision sometimes reads a Latin trainer name with a lookalike Cyrillic glyph
+# ("Мommy4Life28" on the SE, 14 Dec).
+_NAME_GLYPHS = str.maketrans({
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O",
+    "Р": "P", "С": "C", "Т": "T", "У": "Y", "Х": "X", "І": "I", "Ј": "J",
+    "а": "a", "в": "b", "е": "e", "к": "k", "м": "m", "н": "h", "о": "o",
+    "р": "p", "с": "c", "т": "t", "у": "y", "х": "x", "і": "i", "ј": "j",
+})
+
+
+def _display_text(text: str) -> str:
+    return norm(text.translate(_NAME_GLYPHS))
+
+
 def search_key(partner: str) -> str:
     """What is typed and matched: the name's first letters, where OCR slips least."""
-    return norm(partner).replace(" ", "")[:7]
+    return _display_text(partner).replace(" ", "")[:7]
 
 
 async def trainer_name(phone: Phone) -> str:
@@ -273,108 +414,213 @@ async def trainer_name(phone: Phone) -> str:
 
 # --- the partner's profile --------------------------------------------------------------
 
+def profile_trade_button(image: Image.Image, boxes: Sequence[OCRBox]) -> OCRBox | None:
+    """The profile's trade action: older LOCAL TRADE label or the newer TRADE button."""
+    local = find_box(boxes, "local", exact=True)
+    if local is not None:
+        return local
+    gift = find_box(boxes, "send gift", exact=True)
+    battle = find_box(boxes, "battle", exact=True)
+    trade = find_box(boxes, "trade", exact=True)
+    if trade is not None:
+        row = [b for b in (gift, battle)
+               if b is not None and abs(b.center_y - trade.center_y) <= image.height * 0.05]
+        if row:
+            return trade
+    if (gift is not None and battle is not None
+            and abs(gift.center_y - battle.center_y) <= image.height * 0.05
+            and find_box(boxes, "remote", exact=True) is None):
+        # The three-button profile keeps TRADE midway between SEND GIFT and
+        # BATTLE; a floating dialog close button can hide its label from OCR.
+        cx = (gift.center_x + battle.center_x) // 2
+        width = max(40, min(gift.width, battle.width))
+        height = max(gift.height, battle.height)
+        return OCRBox("trade", 1.0, int(cx - width / 2), int(gift.y), width, height)
+    return None
+
+
 def profile_of(partner: str) -> Callable[[Image.Image, list[OCRBox]], bool]:
     key = search_key(partner)
     def ready(_image: Image.Image, boxes: list[OCRBox]) -> bool:
-        named = any(norm(b.text).replace(" ", "").replace("|", "l").startswith(key) for b in boxes)
-        return named and find_box(boxes, "local", exact=True) is not None
+        named = any(_display_text(b.text).replace(" ", "").replace("|", "l").startswith(key) for b in boxes)
+        return named and profile_trade_button(_image, boxes) is not None
     return ready
 
 
-async def open_partner(phone: Phone, partner: str) -> None:
+def _friend_search_labels(image: Image.Image, boxes: list[OCRBox]) -> list[OCRBox]:
+    # The friend-request banner moves the input down, but it stays aligned
+    # to the left of the avatar and trainer-name column.
+    return [b for b in boxes if b.x < .25 * image.width and .16 <= b.center_y / image.height < .42
+            and norm(b.text) not in {"me", "friends", "social", "add friend"}
+            and "friend request" not in norm(b.text)
+            and not re.fullmatch(r"\(\s*\d+\s*\)", b.text.strip())]
+
+
+_XP_PROGRESS = re.compile(r"[\d,]+\s*/\s*[\d,]+")
+
+
+def _on_me_tab(image: Image.Image, boxes: list[OCRBox]) -> bool:
+    """The profile's ME tab: its LEVEL label and the XP "earned / needed" figure.
+
+    The FRIENDS header (and a stale "(1)" search count under it) stays drawn on
+    the ME tab. On 2 Dec the SE read that as the friends list, never walked to
+    the FRIENDS tab, and failed every lane with "could not verify an empty
+    friends search". The ME tab's bottom buttons OCR too unreliably to use.
+    """
+    level = find_box(boxes, "level", exact=True)
+    return bool(level and level.center_y > .4 * image.height
+                and any(_XP_PROGRESS.fullmatch(b.text.strip()) for b in boxes))
+
+
+def _on_friends_tab(image: Image.Image, boxes: list[OCRBox]) -> bool:
+    header = find_box(boxes, "friends", exact=True)
+    return bool(header and header.center_y < .16 * image.height
+                and .3 < header.center_x / image.width < .7
+                and not _on_me_tab(image, boxes))
+
+
+def _friends_result_count(image, boxes):
+    if _on_friends_tab(image, boxes):
+        for box in boxes:
+            count = re.fullmatch(r"\(\s*([\d,]+)\s*\)", box.text.strip())
+            if count and .32 < box.center_x / image.width < .68 and box.center_y < .16 * image.height:
+                return count[1].replace(",", "")
+    return None
+
+
+def _friends_search_button(image, boxes):
+    if not _on_friends_tab(image, boxes):
+        return None
+    add = find_box(boxes, "add friend", exact=True)
+    search = find_box(boxes, "search", exact=True)
+    if (add and search and add.center_x < search.center_x
+            and abs(add.center_y - search.center_y) < .025 * image.height):
+        return search
+    return None
+
+
+def _searchable_friends_list(image, boxes):
+    return _friends_result_count(image, boxes) is not None or _friends_search_button(image, boxes) is not None
+
+
+def _partner_row(image: Image.Image, boxes: list[OCRBox], partner: str) -> OCRBox | None:
+    if not _on_friends_tab(image, boxes):
+        return None
+
+    def name_key(text: str) -> str:
+        return _display_text(text.replace("|", "l")).replace(" ", "").replace("i", "l")
+
+    wanted = name_key(partner)
+    fields = _friend_search_labels(image, boxes)
+    field = _friends_search_button(image, boxes) or next(
+        (b for b in fields if name_key(b.text).startswith(wanted[:4])), None)
+    if field is None:
+        # A long iOS search can start farther right than the short placeholder.
+        # The field still sits above the name row, directly below the tabs.
+        field = next((b for b in boxes if .25 <= b.x / image.width < .30
+                      and .16 <= b.center_y / image.height < .27
+                      and name_key(b.text).startswith(wanted[:4])), None)
+    if field is None and _searchable_friends_list(image, boxes):
+        field = next((b for b in fields if norm(b.text) == "search"), None)
+    if field is None:
+        return None
+
+    def row_name(text):
+        # Vision can split a long handle in two and merge the right-hand
+        # activity status into the same box. Keep the entire trainer name.
+        handle = re.sub(r"(?:\s+[•·]?\s*|[•·]\s*)(?:\d+\+?\s+(?:days?|hours?|minutes?)\s+ago|today|yesterday|online)\s*$",
+                        "", text, flags=re.I)
+        return name_key(handle)
+
+    rows = [b for b in boxes if .25 <= b.x / image.width < .40
+            and b.center_y > field.center_y + .04 * image.height
+            # Vision sometimes groups the handle and right-hand status into one box.
+            and wanted in {name_key(b.text), row_name(b.text)}
+            and " sent" not in norm(b.text)]
+    return rows[0] if len(rows) == 1 else None
+
+
+async def open_partner(phone: Phone, partner: str) -> tuple[Image.Image, list[OCRBox]]:
     """From anywhere the starter can walk home from, to the partner's profile."""
     image, boxes = await phone.read()
-    if profile_of(partner)(image, boxes):
-        return
-    await leave_previous_trade(phone, (image, boxes))
-    await walk_to_friends(phone)
-    image, boxes = await phone.read()
-    search = find_box(boxes, "search", exact=True)
-    if search is None:
-        stale = next(
-            (
-                b for b in boxes
-                if image.height * 0.18 <= b.center_y < image.height * 0.27
-                and norm(b.text) not in {"me", "friends", "social", "add friend"}
-                and not re.fullmatch(r"[\(\)\d\s]+", b.text.strip())
-            ),
-            None,
-        )
-        if stale is not None:
-            await phone.tap([int(image.width * FRIENDS_SEARCH_CLEAR_X), stale.center_y], image)
-            await asyncio.sleep(1.0)
-            image, boxes = await phone.read()
-            search = find_box(boxes, "search", exact=True) or stale
-    if search is None:
-        raise StepFailed(f"no SEARCH on the friends list (saved {phone.save(image, 'no-friend-search')})")
-    await phone.tap_box(search, image)
-    await asyncio.sleep(1.5)
-    if phone.ios:
-        await _clear_ios_native_text(phone)
-    else:
-        await clear_field(phone, 12)
-    key = search_key(partner)
-    await type_text(phone, key)
-    await submit(phone)
+    is_partner = profile_of(partner)
 
-    def row(image: Image.Image, boxes: list[OCRBox]) -> OCRBox | None:
-        # The search box itself starts with the key too (ios-one, 4 Nov): a row is
-        # longer than what was typed and sits below the box.
-        # A name exactly the typed key is a row too, and "<name> sent you a
-        # Gift!" under it is not: aiming from that line missed the avatar
-        # (observed when searching for a trainer handle).
-        # The box holds the key, or the whole name a retry types.
-        typed = [
-            b for b in boxes
-            if norm(b.text).replace(" ", "").replace("|", "l").startswith(key[:4])
-            and b.center_y < image.height * 0.27
-        ]
-        field = min(typed, key=lambda b: b.center_y) if typed else None
-        floor = field.center_y + image.height * 0.04 if field is not None else image.height * 0.26
-        rows = [
-            b for b in boxes
-            if norm(b.text).replace(" ", "").replace("|", "l").startswith(key)
-            and "sent you" not in norm(b.text)
-            and b.center_y > floor
-        ]
-        return min(rows, key=lambda b: b.center_y) if rows else None
+    def profile_ready(frame, labels):
+        if location_unavailable(labels):
+            raise LocationUnavailable(f"{phone.name}: Pokémon GO reports a location error")
+        return is_partner(frame, labels)
 
-    hit = None
-    for attempt in range(3):
-        ok, image, boxes = await settle(phone, lambda i, b: row(i, b) is not None, 8)
-        hit = row(image, boxes) if ok else None
-        if hit is not None:
-            break
-        # "(1)" over an empty list: the match is found but not drawn (android-four,
-        # android-three, 4 Nov).  Typing the search again draws it.
-        field = next(
-            (
-                b for b in boxes
-                if norm(b.text).replace(" ", "").replace("|", "l").startswith(key[:4])
-                and b.center_y < image.height * 0.27
-            ),
-            None,
-        )
-        if field is None:
-            # The typing never reached a search box: the SE sat on the plain
-            # friends list, SEARCH still showing, and the trade gave up on
-            # another trainer (the same search worked on a replay).
-            field = find_box(boxes, "search", exact=True)
-            if field is None:
-                break
-        if phone.ios and norm(field.text) != "search":
-            await phone.tap([int(image.width * FRIENDS_SEARCH_CLEAR_X), field.center_y], image)
-            await asyncio.sleep(1.0)
-            image, boxes = await phone.read()
-            field = find_box(boxes, "search", exact=True) or field
-        await phone.tap_box(field, image)
-        await asyncio.sleep(1.2)
+    if profile_ready(image, boxes):
+        return image, boxes
+    async def enter_query(image, boxes, query):
+        search = find_box(boxes, "search", exact=True)
+        if search is None and find_box(boxes, "friends", exact=True) is not None:
+            stale = next(iter(_friend_search_labels(image, boxes)), None)
+            if stale is not None:
+                # The Android editor can leave the existing query intact after
+                # delete key events. The in-game X clears it before refocusing.
+                await phone.tap([int(image.width * FRIENDS_SEARCH_CLEAR_X), stale.center_y], image)
+                await asyncio.sleep(1.0)
+                image, boxes = await phone.read()
+                search = find_box(boxes, "search", exact=True)
+        if search is None:
+            raise StepFailed(f"could not verify an empty friends search (saved {phone.save(image, 'no-friend-search')})")
+        await phone.tap_box(search, image)
+        await asyncio.sleep(1.5)
         if phone.ios:
             await _clear_ios_native_text(phone)
-        else:
-            await clear_field(phone, len(partner) + 5)
-        await type_text(phone, key if attempt % 2 else partner.lower().replace("|", "l"))
+        await type_text(phone, query)
         await submit(phone)
+
+    key = search_key(partner)
+    # Vision can return an uppercase I for a lowercase l inside a handle.
+    retry_query = _clean_name(re.sub(r"(?<=[a-z])I", "l", partner)).lower()
+    scrolled = False
+    def single_match(frame, labels):
+        return (_friends_result_count(frame, labels) == "1"
+                and any(norm(b.text).replace(" ", "") in {key, retry_query}
+                        for b in _friend_search_labels(frame, labels)))
+
+    async def find_row(frame, labels):
+        nonlocal scrolled
+        row = _partner_row(frame, labels, partner)
+        if row is None and not scrolled and single_match(frame, labels):
+            # The filtered list can retain a scroll position below its one
+            # result. Reveal the row before clearing a correct search.
+            scrolled = True
+            w, h = frame.size
+            await phone.swipe([w // 2, round(.48 * h)], [w // 2, round(.83 * h)], frame)
+            _, frame, labels = await settle(phone, lambda i, b: _partner_row(i, b, partner) is not None, 3)
+            row = _partner_row(frame, labels, partner)
+        return frame, labels, row
+
+    image, boxes, hit = await find_row(image, boxes)
+    if hit is None and not _searchable_friends_list(image, boxes):
+        await leave_previous_trade(phone, (image, boxes))
+        await walk_to_friends(phone)
+        image, boxes = await phone.read()
+        image, boxes, hit = await find_row(image, boxes)
+    if hit is None:
+        for query in dict.fromkeys((key, retry_query)):
+            await enter_query(image, boxes, query)
+            _, image, boxes = await settle(phone, lambda i, b: _partner_row(i, b, partner) is not None
+                                           or (not scrolled and single_match(i, b)), 5)
+            image, boxes, hit = await find_row(image, boxes)
+            if hit is not None or find_box(boxes, "friends", exact=True) is None:
+                break
+    if hit is None:
+        front = getattr(getattr(phone, "target", None), "front_package", None)
+        if (scrolled and single_match(image, boxes) and not phone.ios and front
+                and await asyncio.to_thread(front) == GAME_PACKAGE):
+            # A genuinely blank Unity list can survive scrolling and a new
+            # search. Re-create it once, still requiring the exact trainer row.
+            await walk_to_friends(phone)
+            image, boxes = await phone.read()
+            hit = _partner_row(image, boxes, partner)
+            if hit is None and _on_friends_tab(image, boxes):
+                await enter_query(image, boxes, retry_query)
+                _, image, boxes = await settle(phone, lambda i, b: _partner_row(i, b, partner) is not None, 5)
+                hit = _partner_row(image, boxes, partner)
     if hit is None:
         front = getattr(getattr(phone, "target", None), "front_package", None)
         if front and await asyncio.to_thread(front) != GAME_PACKAGE:
@@ -383,35 +629,38 @@ async def open_partner(phone: Phone, partner: str) -> None:
         if not find_box(boxes, "friends", exact=True):
             raise StepFailed(f"{phone.name}: lost the friends screen during partner search "
                              f"(saved {phone.save(image, 'partner-search-interrupted')})")
+        if any(b.center_y < image.height * .16 and re.fullmatch(r"\(\s*[1-9]\d*\s*\)", b.text.strip())
+               for b in boxes):
+            raise StepFailed(f"{phone.name}: friend search reports a match but its row did not render "
+                             f"(saved {phone.save(image, 'partner-row-not-drawn')})")
+        if find_box(boxes, "search", exact=True) is not None and find_box(boxes, "add friend") is not None:
+            raise StepFailed(f"{phone.name}: friend search field did not accept {partner!r} "
+                             f"(saved {phone.save(image, 'partner-search-unopened')})")
         raise StepFailed(f"{partner} is not on the friends list (saved {phone.save(image, 'no-partner')})")
-    # The avatar, left of the name: the name itself opens their gift first.
-    # The avatar's centre sits further under the name on some display sizes.
-    # A tap at +0.012 can miss, so each retry taps lower.
-    row_y, row_image = hit.center_y, image
-    for drop in (0.012, 0.03, 0.045):
-        if drop != 0.012:
-            image, boxes = await phone.read()
-            if (profile_of(partner)(image, boxes) or find_box(boxes, "open", exact=True) is not None
-                    or row(image, boxes) is None):
-                break
-        point = [int(row_image.width * 0.15), row_y + int(row_image.height * drop)]
-        phone.say(f"tapping {partner}'s avatar at {point} on a {row_image.width}x{row_image.height} "
-                  f"frame (row {hit.text!r} y={row_y}; saved {phone.save(row_image, 'avatar-tap')})")
-        await phone.tap(point, row_image)
-        ok, image, boxes = await settle(
-            phone, lambda i, b: profile_of(partner)(i, b) or find_box(b, "open", exact=True) is not None, 6)
-        if ok:
+    for drop in (.022, .035, .012):
+        hit = _partner_row(image, boxes, partner)
+        if hit is None:
             break
-    for _ in range(3):
+        point = [int(image.width * .15), hit.center_y + round(image.height * drop)]
+        await phone.tap(point, image)
         ok, image, boxes = await settle(
-            phone, lambda i, b: profile_of(partner)(i, b) or find_box(b, "open", exact=True) is not None, 10)
-        if profile_of(partner)(image, boxes):
-            return
-        if find_box(boxes, "open", exact=True) is not None:
-            # Their gift, full screen.  Closed, never opened here.
+            phone, lambda i, b: profile_ready(i, b) or find_box(b, "open", exact=True) is not None, 3)
+        if profile_ready(image, boxes):
+            return image, boxes
+        if ok:
+            # The row opened a gift. Close it and wait for the profile or list.
             point = close_button(image) or [int(image.width * GIFT_CLOSE[0]), int(image.height * GIFT_CLOSE[1])]
             await phone.tap(point, image)
-            await asyncio.sleep(2)
+            _, image, boxes = await settle(phone, lambda i, b: profile_ready(i, b)
+                                           or _partner_row(i, b, partner) is not None, 4)
+            if profile_ready(image, boxes):
+                return image, boxes
+        elif _partner_row(image, boxes, partner) is None:
+            # The tap left the list, so allow the incoming profile time to draw.
+            ok, image, boxes = await settle(phone, profile_ready, 5)
+            if ok:
+                return image, boxes
+            break
     raise StepFailed(f"{partner}'s profile did not open (saved {phone.save(image, 'no-profile')})")
 
 
@@ -444,6 +693,27 @@ def picker(image: Image.Image, boxes: list[OCRBox]) -> bool:
                      and find_box(boxes, "eggs", exact=True) is None)))
 
 
+def picker_collapsed(boxes: Sequence[OCRBox]) -> bool:
+    text = " ".join(norm(box.text) for box in boxes)
+    return "waiting for " in text and bool(re.search(r"\bto select (?:their )?pokemon\b", text))
+
+
+async def reopen_picker(phone: Phone, image: Image.Image, boxes: list[OCRBox]):
+    """Restore the picker from the waiting screen without leaving the trade."""
+    if not picker_collapsed(boxes):
+        return image, boxes
+    for y in (.94, .93):
+        await phone.tap([round(image.width * .5), round(image.height * y)], image)
+        opened, image, boxes = await settle(phone, lambda i, b: picker(i, b) or expired(b), 4)
+        if expired(boxes):
+            raise TradeExpired(phone.name)
+        if opened:
+            return image, boxes
+        if not picker_collapsed(boxes):
+            break
+    raise StepFailed(f"{phone.name}: the trade picker could not reopen")
+
+
 def picker_field(image: Image.Image, boxes: list[OCRBox]) -> OCRBox | None:
     """Whatever text the picker's search field shows, by its place under the counter."""
     counter = _counter(image, boxes)
@@ -463,8 +733,18 @@ def expired(boxes: list[OCRBox]) -> bool:
     return "has expired" in joined or "trade expired" in joined
 
 
-def detail(_image: Image.Image, boxes: list[OCRBox]) -> bool:
-    return find_box(boxes, "next", exact=True) is not None
+def next_button(image: Image.Image, boxes: list[OCRBox]) -> OCRBox | None:
+    button = find_box(boxes, "next", exact=True)
+    if button is not None:
+        return button
+    if not (find_box(boxes, "cp") and find_box(boxes, "hp")):
+        return None
+    band = (0, int(image.height * .70), image.width, int(image.height * .92))
+    return find_box(gbl_vision.recognize(image, band), "next", exact=True)
+
+
+def detail(image: Image.Image, boxes: list[OCRBox]) -> bool:
+    return next_button(image, boxes) is not None
 
 
 def confirm_screen(_image: Image.Image, boxes: list[OCRBox]) -> bool:
@@ -473,6 +753,19 @@ def confirm_screen(_image: Image.Image, boxes: list[OCRBox]) -> bool:
 
 def trade_limit(boxes: Sequence[OCRBox]) -> bool:
     return find_box(boxes, "trading limit", "trade limit", "traded the maximum") is not None
+
+
+def trading_cooldown(boxes: Sequence[OCRBox]) -> int | None:
+    """Return remaining cooldown seconds if 'Trading cooldown: M:SS remaining' + OK is shown."""
+    if find_box(boxes, "ok", exact=True) is None:
+        return None
+    joined = " ".join(norm(b.text) for b in boxes)
+    if "trading cooldown" not in joined:
+        return None
+    match = re.search(r"(\d+)\s*:\s*(\d{2})", " ".join(b.text for b in boxes))
+    if match:
+        return int(match.group(1)) * 60 + int(match.group(2))
+    return 5
 
 
 def price(image: Image.Image, boxes: Sequence[OCRBox]) -> int | None:
@@ -510,7 +803,8 @@ def lucky(boxes: Sequence[OCRBox]) -> bool:
 def trainer_identity(name: str) -> str:
     # Vision alternately reads the same vertical glyph as I, lowercase L, or
     # a pipe on the sign-in and friendship cards. Trainer handles have no spaces.
-    return norm(name.translate(str.maketrans({"I": "l", "|": "l"}))).replace(" ", "")
+    folded = name.translate(_NAME_GLYPHS).translate(str.maketrans({"I": "l", "|": "l"}))
+    return norm(folded).replace(" ", "")
 
 
 def golden_trade_board(image: Image.Image) -> bool:
@@ -551,7 +845,7 @@ def golden_trade_board(image: Image.Image) -> bool:
 def guaranteed_profile(image: Image.Image, boxes: list[OCRBox], partner: str) -> bool:
     # Both live friend profiles showed a "• Lucky Friend •" badge directly below
     # the partner's name and buddy, in the upper left of the LOCAL TRADE profile.
-    if find_box(boxes, "local", exact=True) is None:
+    if profile_trade_button(image, boxes) is None:
         return False
     name = next((b for b in boxes if trainer_identity(b.text) == trainer_identity(partner)
                  and b.center_y < image.height * 0.22 and b.center_x < image.width * 0.65), None)
@@ -731,6 +1025,29 @@ def max_move_warning(boxes: Sequence[OCRBox]) -> bool:
     )
 
 
+# Caveats the donors do not mind giving away (3 Dec: only the receiver keeps
+# costumes and backgrounds; every other phone trades them like any spare).
+COSMETIC_REASONS = ("background", "costume")
+
+
+def cosmetic_warning(boxes: Sequence[OCRBox], *, max_move_ok: bool = False) -> bool:
+    """A pre-confirm warning whose every listed caveat is a costume or a background.
+
+    With `max_move_ok`, a Max Move reset may sit alongside them (the SE's
+    Falinks warned of both, 3 Dec).  Buddy and Mega level resets never pass.
+    """
+    title = find_box(boxes, "are you sure you want to trade")
+    yes = find_box(boxes, "yes", exact=True)
+    if title is None or yes is None:
+        return False
+    reasons = [norm(b.text) for b in boxes
+               if title.center_y < b.center_y < yes.center_y and b is not title
+               and "this pok" not in norm(b.text) and len(norm(b.text)) > 3]
+    allowed = COSMETIC_REASONS + (("max move",) if max_move_ok else ())
+    return (any(any(r in text for r in COSMETIC_REASONS) for text in reasons)
+            and all(any(r in text for r in allowed) for text in reasons))
+
+
 def special_confirm_dialog(boxes: Sequence[OCRBox]) -> bool:
     """Match Pokémon GO's post-CONFIRM Special Trade modal even when it wraps across lines."""
     joined = " ".join(norm(b.text) for b in boxes)
@@ -741,46 +1058,88 @@ def special_confirm_dialog(boxes: Sequence[OCRBox]) -> bool:
     )
 
 
-async def start_local(phone: Phone) -> None:
-    image, boxes = await phone.read()
+async def start_local(phone: Phone, *, profile=None) -> None:
+    with contextlib.suppress(AttributeError):
+        phone._last_picker_frame = None
+    image, boxes = await phone.read() if profile is None else profile
     if trade_limit(boxes):
         raise DailyLimit("the daily trading limit is reached")
-    local = find_box(boxes, "local", exact=True)
+    local = profile_trade_button(image, boxes)
     if local is None:
-        raise StepFailed("no LOCAL TRADE on the profile")
+        raise StepFailed("no TRADE button on the profile")
     await phone.tap_box(local, image, -0.035)
-    for attempt in range(4):
+    notices = 0
+    # Re-tap LOCAL quickly (4.5s) if the first tap was absorbed by a post-trade
+    # profile animation, while still giving a real "Waiting for partner..." lobby
+    # the full timeout.
+    waits = (4.5, 12.0, SLOW_TIMEOUT * 2, SLOW_TIMEOUT * 2)
+    for attempt, wait_timeout in enumerate(waits):
         ok, image, boxes = await settle(
-            phone, lambda i, b: picker(i, b) or trade_limit(b) or expired(b)
-            or find_box(b, "trading service temporarily") is not None, SLOW_TIMEOUT * 2 if attempt else 12)
+            phone, lambda i, b: picker(i, b) or picker_collapsed(b) or confirm_screen(i, b)
+            or trade_limit(b) or expired(b)
+            or trading_cooldown(b) is not None
+            or find_box(b, "trading service temporarily") is not None, wait_timeout)
+        if confirm_screen(image, boxes):
+            raise StepFailed(f"{phone.name}: trade room showed an existing offer before either selection "
+                             f"(saved {phone.save(image, 'stale-trade-offer')})")
+        if picker_collapsed(boxes):
+            image, boxes = await reopen_picker(phone, image, boxes)
+            ok = True
         if find_box(boxes, "trading service temporarily"):
             shot = phone.save(image, "trade-service-unavailable")
             dismiss = find_box(boxes, "ok", exact=True)
             if dismiss:
                 await phone.tap_box(dismiss, image)
             raise StepFailed(f"{phone.name}: trading service temporarily unavailable (saved {shot})")
+        cooldown = trading_cooldown(boxes)
+        if cooldown is not None:
+            await phone.tap_box(find_box(boxes, "ok", exact=True), image)
+            await asyncio.sleep(min(max(2.0, cooldown + 1.0), 15.0))
+            after_img, after_boxes = await phone.read()
+            retry_local = profile_trade_button(after_img, after_boxes)
+            if retry_local is not None:
+                await phone.tap_box(retry_local, after_img, -0.035)
+            continue
         if expired(boxes):
             # One notice per earlier cancelled trade arrives late; on iOS closing
             # it leaves the wait up, while on Android it can drop back to the profile.
             await phone.tap_box(find_box(boxes, "ok", exact=True), image)
-            await asyncio.sleep(1.5)
+            notices += 1
+            if notices >= 2:
+                raise TradeExpired(phone.name, repeated=True)
+            await asyncio.sleep(1.0)
             after_img, after_boxes = await phone.read()
-            retry_local = find_box(after_boxes, "local", exact=True)
+            retry_local = profile_trade_button(after_img, after_boxes)
             if retry_local is not None:
                 await phone.tap_box(retry_local, after_img, -0.035)
             continue
-        if not ok and attempt < 2:
-            retry_local = find_box(boxes, "local", exact=True)
+        if not ok and attempt < len(waits) - 1:
+            retry_local = profile_trade_button(image, boxes)
             if retry_local is not None:
                 await phone.tap_box(retry_local, image, -0.035)
                 continue
-            if attempt == 0:
+            if attempt < 2:
                 continue
         break
     if trade_limit(boxes):
         raise DailyLimit("the daily trading limit is reached")
+    if notices and not picker(image, boxes):
+        raise TradeExpired(phone.name)
     if not ok:
         raise StepFailed(f"the trade picker did not open (saved {phone.save(image, 'no-picker')})")
+    with contextlib.suppress(AttributeError):
+        phone._last_picker_frame = (image, boxes, time.monotonic())
+
+
+async def read_picker(phone: Phone) -> tuple[Image.Image, list[OCRBox]]:
+    """Reuse the fresh picker frame that just verified lobby entry, once."""
+    cached = getattr(phone, "_last_picker_frame", None)
+    if cached is not None:
+        phone._last_picker_frame = None
+        image, boxes, captured = cached
+        if time.monotonic() - captured <= 3:
+            return image, boxes
+    return await phone.read()
 
 
 @contextlib.asynccontextmanager
@@ -834,13 +1193,16 @@ async def _clear_ios_native_text(phone: Phone) -> bool:
 
 async def search_picker(phone: Phone, term: str, force: bool = False) -> None:
     """Put `term` in the picker's search field, unless it is there already."""
-    image, boxes = await phone.read()
+    image, boxes = await reopen_picker(phone, *await phone.read())
     if expired(boxes):
         ok_btn = find_box(boxes, "ok", exact=True)
         if ok_btn is not None:
             await phone.tap_box(ok_btn, image)
-        raise StepFailed("the trade expired")
-    shown = next((b for b in boxes if "&" in b.text and b.center_y < image.height * 0.25), None)
+        raise TradeExpired(phone.name)
+    # The battle-party picker draws its field at 0.302h on the SE; a 0.25h
+    # limit lost a filled field there, so the buddy fallback searches were
+    # never typed and the battle found no buddy (SE, 26 Nov).
+    shown = next((b for b in boxes if "&" in b.text and b.center_y < image.height * 0.34), None)
     on_overlay = (
         shown is None
         and find_box(boxes, "recent") is not None
@@ -938,6 +1300,8 @@ async def choose(phone: Phone, term: str, species: str) -> None:
         await phone.tap([tile.center_x, tile.center_y - int(image.height * 0.03)], image)
         ok, image, boxes = await settle(phone, detail, 8)
         if ok:
+            with contextlib.suppress(AttributeError):
+                phone._last_detail_frame = (image, boxes, time.monotonic())
             return
         # A greyed tile opens nothing: it cannot be traded.
     raise TradeOver(f"the {species} left cannot be traded (saved {phone.save(image, 'untradeable')})")
@@ -945,10 +1309,23 @@ async def choose(phone: Phone, term: str, species: str) -> None:
 
 async def press(phone: Phone, word: str, after: Callable[[Image.Image, list[OCRBox]], bool],
                 timeout: float = SLOW_TIMEOUT, *, allow_lucky: bool = False,
-                allow_max_move_reset: bool = False) -> tuple[Image.Image, list[OCRBox]]:
+                allow_max_move_reset: bool = False,
+                allow_cosmetic_warning: bool = False) -> tuple[Image.Image, list[OCRBox]]:
     # White on the green pill, NEXT is missed now and then (ios-one, 4 Nov).
-    _, image, boxes = await settle(phone, lambda _i, b: find_box(b, word, exact=True) is not None, 8)
-    button = find_box(boxes, word, exact=True)
+    def locate(image, boxes):
+        return next_button(image, boxes) if word == "next" else find_box(boxes, word, exact=True)
+
+    cached = getattr(phone, "_last_detail_frame", None) if word == "next" else None
+    if cached is not None:
+        with contextlib.suppress(AttributeError):
+            phone._last_detail_frame = None
+    button = None
+    if cached is not None and time.monotonic() - cached[2] <= 2.5:
+        image, boxes = cached[0], cached[1]
+        button = locate(image, boxes)
+    if button is None:
+        _, image, boxes = await settle(phone, lambda i, b: locate(i, b) is not None, 8)
+        button = locate(image, boxes)
     if button is None:
         # A whole-frame read can turn it into "EXEN"; the pill's band on its
         # own reads true (ios-one Weedle, 4 Nov).
@@ -965,27 +1342,33 @@ async def press(phone: Phone, word: str, after: Callable[[Image.Image, list[OCRB
         await phone.tap_box(button, image)
         ok, image, boxes = await settle(phone, lambda i, b: after(i, b) or trade_warning(b), 8)
         if trade_warning(boxes):
+            accept = None
             if word == "next" and allow_max_move_reset and max_move_warning(boxes):
+                accept = "Max Move reset"
+            elif word == "next" and allow_cosmetic_warning and cosmetic_warning(
+                    boxes, max_move_ok=allow_max_move_reset):
+                accept = "costume/background"
+            if accept:
                 yes_btn = find_box(boxes, "yes", exact=True)
                 if yes_btn is not None:
-                    phone.say("accepting Max Move reset warning on donor trade")
+                    phone.say(f"accepting {accept} warning on donor trade")
                     await phone.tap_box(yes_btn, image)
                     ok, image, boxes = await settle(phone, after, 10)
                     if ok:
                         return image, boxes
-                    button = find_box(boxes, word, exact=True)
+                    button = locate(image, boxes)
                     if button is not None and time.monotonic() <= deadline:
                         continue
             no_btn = find_box(boxes, "no", exact=True)
             if no_btn is not None:
                 await phone.tap_box(no_btn, image)
                 await asyncio.sleep(1.5)
-            raise TradeRefused(
+            raise TradeWarningRefused(
                 f"{phone.name}: trade warning dialog refused (saved {phone.save(image, 'trade-warning')})"
             )
         if ok:
             return image, boxes
-        button = find_box(boxes, word, exact=True)
+        button = locate(image, boxes)
         if button is None or time.monotonic() > deadline:
             raise StepFailed(f"{word.upper()} led nowhere expected (saved {phone.save(image, 'after-' + word)})")
 
@@ -995,17 +1378,27 @@ async def leave_previous_trade(phone: Phone, frame=None) -> None:
     image, boxes = frame if frame is not None else await phone.read()
     if find_box(boxes, "tags", exact=True) or find_box(boxes, "eggs", exact=True):
         return
-    if (picker(image, boxes) or expired(boxes) or confirm_screen(image, boxes)
+    stale_expiry = expired(boxes)
+    if (picker(image, boxes) or stale_expiry or confirm_screen(image, boxes)
             or detail(image, boxes) and (find_box(boxes, "hp") or find_box(boxes, "cp"))):
         await asyncio.to_thread(_check_trainer_pending, [phone.name])
         await cancel(phone)
+        if stale_expiry:
+            _, boxes = await phone.read()
+            if expired(boxes):
+                raise TradeExpired(phone.name, repeated=True)
+
+
+CANCEL_WAIT = 45.0  # seconds the game may take to drop a trade after the picker's X
 
 
 async def cancel(phone: Phone) -> None:
     """Leave whatever trade screen this is, answering YES to "cancel this trade?"."""
+    with contextlib.suppress(AttributeError):
+        phone._last_picker_frame = None
     for _ in range(5):
         image, boxes = await phone.read()
-        if (find_box(boxes, "local", exact=True) or find_box(boxes, "add friend")
+        if (profile_trade_button(image, boxes) or find_box(boxes, "add friend")
                 or find_box(boxes, "tags", exact=True) or on_map(image)):
             return
         if expired(boxes):
@@ -1033,10 +1426,16 @@ async def cancel(phone: Phone) -> None:
             # The detail grid and the picker X occupy the same bottom-centre
             # position on the SE and Moto. Back and the top-left door miss them.
             point = [image.width // 2, round(image.height - image.width * 0.13)]
-            if picker(image, boxes):
+            on_picker = picker(image, boxes)
+            if on_picker:
                 point = close_button(image) or point
             await phone.tap(point, image)
-            await asyncio.sleep(1.5)
+            if on_picker:
+                # The OnePlus keeps the picker up for tens of seconds after its
+                # X, until the game drops the trade (4 Dec 2026, 16:31).
+                await settle(phone, lambda i, b: not picker(i, b) or expired(b), CANCEL_WAIT)
+            else:
+                await asyncio.sleep(1.5)
             continue
         if phone.ios or confirm_screen(image, boxes):
             await phone.tap([int(image.width * DOOR[0]), int(image.height * DOOR[1])], image)
@@ -1060,7 +1459,9 @@ async def finish(phone: Phone, partner: str, special_ok: bool = False,
     repeats = 0
     while time.monotonic() < deadline:
         image, boxes = await phone.read()
-        if profile_of(partner)(image, boxes):
+        profile_after_peer_receipt = (offer and receipts and profile_trade_button(image, boxes)
+                                      and find_box(boxes, "battle", exact=True))
+        if profile_of(partner)(image, boxes) or profile_after_peer_receipt:
             # Only a peer receipt can substantiate this exchange if we missed ours.
             if seen == "?" and receipts is not None:
                 phone.save(image, "profile-without-receipt")
@@ -1076,21 +1477,31 @@ async def finish(phone: Phone, partner: str, special_ok: bool = False,
         if trade_limit(boxes):
             raise DailyLimit("the daily trading limit is reached")
         if expired(boxes) or find_box(boxes, "trade was canceled", "trade was cancelled"):
-            raise TradeCancelled(f"{phone.name}: the game cancelled the trade")
-        if offer and seen == "?" and repeats < 2 and time.monotonic() >= retry_after:
+            raise TradeCancelled(f"{phone.name}: the game cancelled the trade "
+                                 f"(saved {phone.save(image, 'cancelled-after-confirm')})")
+        if trading_cooldown(boxes) is not None:
+            await phone.tap_box(find_box(boxes, "ok", exact=True), image)
+            await asyncio.sleep(0.6)
+            continue
+        if offer and seen == "?" and repeats < 8 and time.monotonic() >= retry_after:
+            boxes = await _confirmation_boxes(phone, image, boxes)
             confirm = find_box(boxes, "confirm", exact=True)
             if confirm and _offer_signature(image, boxes) == offer:
                 await phone.tap_box(confirm, image)
                 repeats += 1
-                retry_after = time.monotonic() + 4
+                retry_after = time.monotonic() + 4.5
                 await asyncio.sleep(POLL)
                 continue
         fields = _receipt_fields(image, boxes)
         if fields:
+            if seen == "?":
+                # Confirmation is proven on this phone. Bound the remaining
+                # screen-dismissal work so it cannot hold up the next trade.
+                deadline = min(deadline, time.monotonic() + 12)
             seen, label, lucky_result = fields
             if receipts is not None and phone.name not in receipts:
                 shot = phone.save(image, f"trade-received-{date.today():%Y%m%d}")
-                receipts[phone.name] = TradeReceipt(shot, label, lucky_result)
+                receipts[phone.name] = TradeReceipt(shot, label, lucky_result, seen)
                 print(f"[{phone.name}] received {label or 'Pokémon'} ({seen}): {shot}", flush=True)
             point = close_button(image)
             if point is None and find_box(boxes, "new weight record", "new height record", "new size record"):
@@ -1101,7 +1512,7 @@ async def finish(phone: Phone, partner: str, special_ok: bool = False,
                 dismiss = find_box(boxes, "ok", "close", exact=True)
                 if dismiss is not None:
                     await phone.tap_box(dismiss, image)
-        await asyncio.sleep(2)
+        await asyncio.sleep(.35 if seen != "?" else .85)
     if seen != "?":
         return seen
     raise TradeOutcomeUnknown(f"{phone.name}: result unreadable (saved {phone.save(image, 'unfinished')})")
@@ -1129,7 +1540,8 @@ async def trade_once(a: Phone, b: Phone, names: dict[str, str], terms: dict[str,
                      guaranteed_details: dict[str, dict] | None = None, propose_special: bool = False,
                      propose_only: bool = False, reselect_approval_id: str | None = None,
                      allow_max_move_reset: Sequence[str] | set[str] = (),
-                     daily_cap: int | None = None) -> dict[str, TradeReceipt]:
+                     daily_cap: int | None = None,
+                     allow_cosmetic_warning: Sequence[str] | set[str] = ()) -> dict[str, TradeReceipt]:
     """Exchange one pair, returning the observed post-trade Pokémon sheets.
 
     A return to the partner profile without a receipt from either phone leaves
@@ -1152,33 +1564,56 @@ async def trade_once(a: Phone, b: Phone, names: dict[str, str], terms: dict[str,
     confirming = False
     reservation = None
     reserved = False
+    # Step timings, so a slow trade shows where its time went (26 Nov).
+    started = last = time.monotonic()
+    laps: list[str] = []
+
+    def lap(stage: str) -> None:
+        nonlocal last
+        now = time.monotonic()
+        laps.append(f"{stage} {now - last:.0f}s")
+        last = now
 
     async def pick(phone: Phone) -> None:
+        began = time.monotonic()
         chooser = (choosers or {}).get(phone.name)
         if chooser is not None:
             await chooser(phone)
         else:
             await choose(phone, terms[phone.name], species[phone.name])
+        laps.append(f"{phone.name} pick {time.monotonic() - began:.0f}s")
+
+    async def open_profile(phone):
+        frame = await open_partner(phone, partner[phone.name])
+        return frame, time.monotonic()
 
     try:
-        await both(open_partner(a, partner[a.name]), open_partner(b, partner[b.name]))
+        opened = await both(open_profile(a), open_profile(b))
+        profiles = [frame if time.monotonic() - read_at <= 3 else None for frame, read_at in opened]
+        lap("open friend")
         if require_guaranteed_lucky:
             async def check_friend(phone: Phone):
                 peer = partner[phone.name]
-                ok, image, _ = await settle(phone, lambda i, b: guaranteed_profile(i, b, peer), timeout=5)
+                ok, image, boxes = await settle(phone, lambda i, b: guaranteed_profile(i, b, peer), timeout=5)
                 if not ok:
                     raise LuckyRequired(f"{phone.name}: could not verify Lucky Friend status for "
                                         f"{peer} (saved {phone.save(image, 'lucky-profile-unverified')})")
                 phone.save(image, "verified-lucky-profile")
-            await both(check_friend(a), check_friend(b))
+                return image, boxes
+            profiles = await both(check_friend(a), check_friend(b))
         else:
-            for phone in (a, b):
-                image, boxes = await phone.read()
+            async def check_ordinary_profile(phone, profile):
+                image, boxes = profile if profile is not None else await phone.read()
                 if lucky(boxes) or guaranteed_profile(image, boxes, partner[phone.name]):
                     raise LuckyAvailable(f"{phone.name}'s profile of {partner[phone.name]} offers a Lucky Trade "
                                          f"(saved {phone.save(image, 'lucky-available')})")
-        await both(start_local(a), start_local(b))
+                return image, boxes
+            profiles = await both(*(check_ordinary_profile(phone, profile)
+                                    for phone, profile in zip((a, b), profiles)))
+        await both(*(start_local(phone, profile=profile) for phone, profile in zip((a, b), profiles)))
+        lap("start trade")
         await both(pick(a), pick(b))
+        lap("pick")
         individuals = {}
         if require_guaranteed_lucky:
             async def identify(phone):
@@ -1194,26 +1629,41 @@ async def trade_once(a: Phone, b: Phone, names: dict[str, str], terms: dict[str,
                         await asyncio.sleep(0.45)
             await both(identify(a), identify(b))
         allowed_max_move = set(allow_max_move_reset)
+        allowed_cosmetic = set(allow_cosmetic_warning)
         next_frames = await both(
             press(a, "next", confirm_screen, allow_lucky=require_guaranteed_lucky,
-                  allow_max_move_reset=a.name in allowed_max_move),
+                  allow_max_move_reset=a.name in allowed_max_move,
+                  allow_cosmetic_warning=a.name in allowed_cosmetic),
             press(b, "next", confirm_screen, allow_lucky=require_guaranteed_lucky,
-                  allow_max_move_reset=b.name in allowed_max_move),
+                  allow_max_move_reset=b.name in allowed_max_move,
+                  allow_cosmetic_warning=b.name in allowed_cosmetic),
         )
         if require_guaranteed_lucky:
             for phone, frame in zip((a, b), next_frames):
                 if frame is not None:
                     phone.save(frame[0], "guaranteed-quote-screen")
         costs = {}
-        async def guarded_button(phone: Phone) -> tuple[OCRBox, Image.Image, tuple | None]:
-            ok, image, boxes = await settle(
-                phone,
-                lambda i, b: expired(b) or trade_warning(b) or (not require_guaranteed_lucky and lucky(b))
-                or (confirm_screen(i, b) and price(i, b) is not None),
-                timeout=8,
-            )
+        offer_names: dict[str, tuple] = {}
+        require_retry_signature = daily_cap is not None and not require_guaranteed_lucky
+        async def guarded_button(phone: Phone, frame=None) -> tuple[OCRBox, Image.Image, tuple | None]:
+            def ready(image, boxes):
+                return (expired(boxes) or trade_warning(boxes) or (not require_guaranteed_lucky and lucky(boxes))
+                        or (confirm_screen(image, boxes) and price(image, boxes) is not None
+                            and (not require_retry_signature or _offer_signature(image, boxes) is not None)))
+
+            async def read_offer():
+                image, boxes = await phone.read()
+                return image, await _confirmation_boxes(phone, image, boxes)
+
+            if frame is not None and require_retry_signature:
+                frame = frame[0], await _confirmation_boxes(phone, *frame)
+            if frame is not None and ready(*frame):
+                ok, (image, boxes) = True, frame
+            else:
+                ok, image, boxes = await settle(phone, ready, timeout=8,
+                                                read=read_offer if require_retry_signature else None)
             if expired(boxes):
-                raise TradeCancelled(f"{phone.name}: the trade expired before confirmation")
+                raise TradeExpired(phone.name)
             if require_guaranteed_lucky:
                 if not guaranteed_offer(image, boxes, partner[phone.name]):
                     raise LuckyRequired(f"{phone.name}: no verified Lucky Trade guarantee on this offer "
@@ -1225,27 +1675,33 @@ async def trade_once(a: Phone, b: Phone, names: dict[str, str], terms: dict[str,
                 raise LuckyAvailable(f"{phone.name}'s trade screen says this would be a Lucky Trade "
                                      f"(saved {phone.save(image, 'lucky-available')})")
             if trade_warning(boxes):
-                raise TradeRefused(f"{phone.name}: trade warning (saved {phone.save(image, 'trade-warning')})")
+                raise TradeWarningRefused(f"{phone.name}: trade warning (saved {phone.save(image, 'trade-warning')})")
             button = find_box(boxes, "confirm", exact=True)
             cost = _quoted_price(image, boxes) if require_guaranteed_lucky else price(image, boxes)
             if not ok or button is None or cost is None:
-                raise StepFailed(f"{phone.name}: could not read CONFIRM and its price "
+                raise StepFailed(f"{phone.name}: could not verify the confirmation screen "
                                  f"(saved {phone.save(image, 'no-confirm')})")
             budget = NORMAL_PRICE if max_special_price is None else max_special_price
             allow_quoted_special = require_guaranteed_lucky and propose_special
             if (cost < 1 or (cost > budget and not allow_quoted_special)
                     or (special(boxes) and max_special_price is None and not allow_quoted_special)):
-                raise TradeRefused(f"{phone.name}: refused cost {cost} or special trade "
-                                   f"(saved {phone.save(image, 'refused-confirm')})")
+                raise TradePriceRefused(f"{phone.name}: refused cost {cost} or special trade "
+                                        f"(saved {phone.save(image, 'refused-confirm')})")
             costs[phone.name] = cost
             repeat_offer = None if require_guaranteed_lucky else _offer_signature(image, boxes)
+            if repeat_offer is not None:
+                offer_names[phone.name] = _offer_names(image, boxes)
             return button, image, repeat_offer
 
-        await both(guarded_button(a), guarded_button(b))
+        initial_buttons = await both(*(guarded_button(phone, frame) for phone, frame in zip((a, b), next_frames)))
+        lap("next")
         if lucky_only:
             raise TradeRefused("a few-copies trade is a suggestion only; never made automatically")
         intent = {"pair": [a.name, b.name], "offered": species, "at": time.time(),
                   "guaranteed_lucky": require_guaranteed_lucky}
+        if require_retry_signature:
+            intent["offer_fingerprints"] = {phone.name: button[2]
+                                            for phone, button in zip((a, b), initial_buttons)}
         if require_guaranteed_lucky:
             offer = {"participants": individuals, "costs": costs.copy(), "special": propose_special}
             token = reselect_approval_id or await trade_approval.request(offer, propose_only=propose_only)
@@ -1257,6 +1713,9 @@ async def trade_once(a: Phone, b: Phone, names: dict[str, str], terms: dict[str,
             raise TradeOver(f"shared trade count reached the configured daily cap of {daily_cap}")
         # The lobby can expire while waiting for approval or a peer journal.
         buttons = await both(guarded_button(a), guarded_button(b))
+        if require_retry_signature and any(current[2] != initial[2]
+                                           for current, initial in zip(buttons, initial_buttons)):
+            raise StepFailed("the offer changed before confirmation")
         if require_guaranteed_lucky:
             trade_approval.consume(token, {**offer, "costs": costs.copy()}, reselected=bool(reselect_approval_id))
         confirming = True
@@ -1265,6 +1724,7 @@ async def trade_once(a: Phone, b: Phone, names: dict[str, str], terms: dict[str,
         await both(a.tap_box(*buttons[0][:2]), b.tap_box(*buttons[1][:2]))
         receipts: dict[str, TradeReceipt] = {}
         special_ok = max_special_price is not None or (require_guaranteed_lucky and propose_special)
+        lap("confirm")
         results = await asyncio.gather(finish(a, partner[a.name], special_ok, receipts, buttons[0][2]),
                                        finish(b, partner[b.name], special_ok, receipts, buttons[1][2]),
                                        return_exceptions=True)
@@ -1282,10 +1742,24 @@ async def trade_once(a: Phone, b: Phone, names: dict[str, str], terms: dict[str,
         }
         if observed:
             await asyncio.to_thread(reservation.update, receipts=observed)
+        if declined and _cancel_contradicted(results, receipts,
+                                             {a.name: buttons[0][2], b.name: buttons[1][2]}):
+            print(f"[trade] {a.name} <-> {b.name}: {declined}, but "
+                  + ", ".join(f"{n} received {r.label or 'its Pokémon'} ({r.cp}) inside the offered range"
+                              for n, r in receipts.items())
+                  + "; recording the exchange", flush=True)
+            declined = None
         if not receipts or declined:
             observations = ", ".join(str(r) for r in results)
-            raise TradeOutcomeUnknown(f"cannot verify the exchange between {a.name} and {b.name}: {observations}; "
-                                      f"reconcile {pending[0]}")
+            unknown = TradeOutcomeUnknown(f"cannot verify the exchange between {a.name} and {b.name}: {observations}; "
+                                          f"reconcile {pending[0]}")
+            if not receipts and not require_guaranteed_lucky:
+                searches = {phone.name: received_search(offer_names.get(phone.name), button[2])
+                            for phone, button in zip((a, b), buttons)}
+                if all(searches.values()):
+                    unknown.searches = searches
+                    unknown.reservation = reservation
+            raise unknown
         if require_guaranteed_lucky and any(receipt.lucky is False for receipt in receipts.values()):
             raise TradeOutcomeUnknown(f"received Pokémon conflicts with the Lucky guarantee; reconcile {pending[0]}")
         with reservation.recording():
@@ -1297,6 +1771,8 @@ async def trade_once(a: Phone, b: Phone, names: dict[str, str], terms: dict[str,
         if require_guaranteed_lucky:
             trade_approval.completed(intent["guaranteed_approval_id"], observed)
         await asyncio.to_thread(reservation.release)
+        lap("receipts")
+        print(f"[trade] {a.name} <-> {b.name}: {time.monotonic() - started:.0f}s ({', '.join(laps)})", flush=True)
         return receipts
     except trade_approval.ProposalReady:
         await asyncio.gather(cancel(a), cancel(b), return_exceptions=True)

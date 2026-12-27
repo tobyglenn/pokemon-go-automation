@@ -327,9 +327,9 @@ class TraversalTests(unittest.IsolatedAsyncioTestCase):
                 berry_ios,
                 "feed_defender",
                 new=mock.AsyncMock(
+                    # card_a: fed, then two rechecks; its last two visits
+                    # are past MAX_RECHECKS and skipped. Then card_b.
                     side_effect=[
-                        (0, None, "razz"),
-                        (0, None, "razz"),
                         (0, None, "razz"),
                         (0, None, "razz"),
                         (0, None, "razz"),

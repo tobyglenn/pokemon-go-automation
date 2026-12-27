@@ -10,9 +10,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from typing import Any, Sequence
+
 from PIL import Image, ImageChops
 
-from . import catch_awarded_android, excellent_throw_android, gbl_vision
+from . import catch_awarded_android, excellent_throw_android, gbl_home_recovery, gbl_vision
 
 # What a claim button says.  Matched against the words inside the orange band
 # rather than the whole screen: "Time left to claim rewards:" is printed on the
@@ -67,6 +69,11 @@ SCROLL_GUARD_READS = 3
 # How much of the tapped band has to be orange again for the button to count as
 # still there.  A claim that took leaves the row a reward tile instead.
 BAND_OVERLAP = 0.5
+
+# Map -> Research binoculars icon coordinates (from gym_feed.py) and Research sub-tabs.
+BINOCULARS_POINTS = ((0.918, 0.850), (0.918, 0.835), (0.918, 0.865))
+RESEARCH_TABS = ("today", "events", "special")
+RESEARCH_SETTLE = 1.8
 
 
 # The name/CP plate an encounter draws over the Pokemon.  Searched across the
@@ -132,6 +139,25 @@ def orange_mask(image: Image.Image) -> Image.Image:
     return mask
 
 
+def blue_mask(image: Image.Image) -> Image.Image:
+    """255 on the blue of a timed or special research CLAIM REWARD (10, 105, 192).
+
+    A finished task of a timed research shown on the TODAY tab ("GO WILD AREA
+    2026", oneplus, 5 Dec 2026) turns into a blue CLAIM REWARD pill, not orange.
+    """
+    red, green, blue = image.convert("RGB").split()
+    tests = (
+        red.point(lambda value: 255 if value <= 70 else 0),
+        green.point(lambda value: 255 if 70 <= value <= 150 else 0),
+        _at_least(blue, 150),
+        _at_least(ImageChops.subtract(blue, green), 50),
+    )
+    mask = tests[0]
+    for test in tests[1:]:
+        mask = ImageChops.multiply(mask, test)
+    return mask
+
+
 def orange_bands(image: Image.Image) -> list[tuple[int, int, int, int]]:
     """Every wide orange horizontal band in this frame, top first.
 
@@ -141,7 +167,8 @@ def orange_bands(image: Image.Image) -> list[tuple[int, int, int, int]]:
     only their words tell them apart.
     """
     width, height = image.size
-    data = orange_mask(image).tobytes()
+    # Blue claim pills count too; their words still decide whether a band is a button.
+    data = ImageChops.lighter(orange_mask(image), blue_mask(image)).tobytes()
     rows: list[tuple[int, int, int]] = []
     for y in range(height):
         row = data[y * width:(y + 1) * width]
@@ -198,13 +225,20 @@ def claim_buttons(image: Image.Image, label: re.Pattern[str]) -> list[ClaimButto
         )
         if named is None:
             continue
+        # Avoid the floating (X) close button centered near the bottom of the screen.
+        tap_x = named.center_x
+        if (
+            named.center_y >= source.height * 0.85
+            and abs(named.center_x - source.width / 2) <= source.width * 0.16
+        ):
+            tap_x = left + (right - left) * 0.22
         buttons.append(
             ClaimButton(
                 label=named.text.strip(),
                 # The label, not the band's middle: the encounter medallion sits
                 # inside the pill on the right and the whole row is the button,
                 # so pressing the words is both correct and the safer half.
-                point=[round(named.center_x * scale), round(named.center_y * scale)],
+                point=[round(tap_x * scale), round(named.center_y * scale)],
                 top=round(top * scale),
                 bottom=round(bottom * scale),
             )
@@ -225,7 +259,7 @@ def plate_visible(image: Image.Image) -> bool:
         return False
     return any(
         box.confidence >= OCR_CONFIDENCE
-        and ENCOUNTER_PLATE.search(gbl_vision.normalize(box.text))
+        and gbl_vision.encounter_plate_text(box.text)
         for box in boxes
     )
 
@@ -350,6 +384,156 @@ async def claim_one(
         await asyncio.sleep(CLAIM_POLL)
 
 
+def _is_teal_pill(pixel: Sequence[int]) -> bool:
+    red, green, blue = pixel[0], pixel[1], pixel[2]
+    return red < 50 and green >= 115 and blue >= 130 and green - red >= 60
+
+
+def _top_boxes(boxes: Sequence[gbl_vision.OCRBox], height: int) -> list[gbl_vision.OCRBox]:
+    return [box for box in boxes if box.center_y < height * 0.25]
+
+
+def is_research_screen(boxes: Sequence[gbl_vision.OCRBox], height: int) -> bool:
+    top_labels = {gbl_vision.normalize(box.text) for box in _top_boxes(boxes, height)}
+    tab_hits = sum(1 for tab in RESEARCH_TABS if tab in top_labels)
+    return tab_hits >= 2 or ("research" in top_labels and tab_hits >= 1)
+
+
+def active_research_tab(
+    image: Image.Image, boxes: Sequence[gbl_vision.OCRBox] | None = None
+) -> str | None:
+    """Which Research sub-tab ('today', 'events', 'special') carries the teal pill."""
+    if boxes is None:
+        try:
+            boxes = gbl_vision.recognize(image)
+        except gbl_vision.VisionOCRError:
+            return None
+    if not is_research_screen(boxes, image.height):
+        return None
+    rgb = image.convert("RGB")
+    for box in _top_boxes(boxes, image.height):
+        label = gbl_vision.normalize(box.text)
+        if label not in RESEARCH_TABS:
+            continue
+        x = min(max(0, round(box.center_x)), rgb.width - 1)
+        y = min(max(0, round(getattr(box, "y", box.center_y) - 4)), rgb.height - 1)
+        if _is_teal_pill(rgb.getpixel((x, y))):
+            return label
+    return None
+
+
+def _can_capture(device: Any) -> bool:
+    return hasattr(device, "capture_frame") or hasattr(device, "screenshot_raw")
+
+
+def on_research_image(image: Image.Image) -> bool:
+    """Whether `image` shows the Research screen (TODAY / EVENTS / SPECIAL)."""
+    source = image
+    if image.width > OCR_WIDTH:
+        source = image.resize(
+            (OCR_WIDTH, max(1, round(image.height * OCR_WIDTH / image.width)))
+        )
+    try:
+        boxes = gbl_vision.recognize(source)
+    except gbl_vision.VisionOCRError:
+        return False
+    return is_research_screen(boxes, source.height)
+
+
+async def on_research_screen(device: Any) -> bool:
+    if not _can_capture(device):
+        return False
+    image, _ts = await catch_awarded_android.capture_frame(device)
+    return await asyncio.to_thread(on_research_image, image)
+
+
+async def detect_research_tab(device: Any) -> str | None:
+    if not _can_capture(device):
+        return None
+    try:
+        image, _ts = await catch_awarded_android.capture_frame(device)
+    except Exception:
+        return None
+    return await asyncio.to_thread(active_research_tab, image)
+
+
+async def _dismiss_exit_prompt(
+    device: Any, image: Image.Image, boxes: Sequence[gbl_vision.OCRBox]
+) -> tuple[Image.Image, list[gbl_vision.OCRBox]]:
+    lines = [gbl_vision.normalize(box.text) for box in boxes]
+    if not any("exit pokemon go" in line for line in lines):
+        return image, list(boxes)
+    cancel = next((box for box in boxes if gbl_vision.normalize(box.text) == "cancel"), None)
+    if cancel is None:
+        return image, list(boxes)
+    print(f"[{device.label}] Cancelling exit dialog")
+    await device.tap([round(cancel.center_x), round(cancel.center_y)])
+    await asyncio.sleep(SCREEN_SETTLE)
+    image, _ts = await catch_awarded_android.capture_frame(device)
+    try:
+        new_boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+    except gbl_vision.VisionOCRError:
+        new_boxes = []
+    return image, new_boxes
+
+
+async def reopen_research_if_on_map(device: Any, target_tab: str | None = None) -> bool:
+    """Reopen the Research screen when a caught reward dropped the phone onto the map."""
+    if not _can_capture(device):
+        return False
+    image, _ts = await catch_awarded_android.capture_frame(device)
+    try:
+        boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+    except gbl_vision.VisionOCRError:
+        boxes = []
+    image, boxes = await _dismiss_exit_prompt(device, image, boxes)
+    if not await asyncio.to_thread(gbl_home_recovery.on_map, image):
+        return False
+    print(f"[{device.label}] Back on the map; reopening Research")
+    width, height = image.size
+    for fx, fy in BINOCULARS_POINTS:
+        await device.tap([round(width * fx), round(height * fy)])
+        await asyncio.sleep(RESEARCH_SETTLE)
+        image, _ts = await catch_awarded_android.capture_frame(device)
+        if not await asyncio.to_thread(gbl_home_recovery.on_map, image):
+            break
+    try:
+        boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+    except gbl_vision.VisionOCRError:
+        return True
+    if not is_research_screen(boxes, image.height):
+        res_box = next(
+            (
+                box
+                for box in _top_boxes(boxes, image.height)
+                if gbl_vision.normalize(box.text) == "research"
+            ),
+            None,
+        )
+        if res_box is not None:
+            await device.tap([round(res_box.center_x), round(res_box.center_y)])
+            await asyncio.sleep(SCREEN_SETTLE)
+            image, _ts = await catch_awarded_android.capture_frame(device)
+            try:
+                boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+            except gbl_vision.VisionOCRError:
+                return True
+    if target_tab and active_research_tab(image, boxes) != target_tab:
+        tab_box = next(
+            (
+                box
+                for box in _top_boxes(boxes, image.height)
+                if gbl_vision.normalize(box.text) == target_tab
+            ),
+            None,
+        )
+        if tab_box is not None:
+            print(f"[{device.label}] Switching back to {target_tab.upper()} tab")
+            await device.tap([round(tab_box.center_x), round(tab_box.center_y)])
+            await asyncio.sleep(SCREEN_SETTLE)
+    return True
+
+
 async def run_device(
     device: excellent_throw_android.AndroidDevice, args: argparse.Namespace
 ) -> int:
@@ -359,6 +543,9 @@ async def run_device(
     caught = 0
     failures = 0
     scrolls = 0
+    target_tab = None if args.dry_run else await detect_research_tab(device)
+    if not args.dry_run:
+        await reopen_research_if_on_map(device, target_tab)
 
     for cycle in range(1, args.max_claims + 1):
         buttons = await read_claim_buttons(device, args.label)
@@ -374,7 +561,10 @@ async def run_device(
             # ball, not a scroll, which is how a test phone spent three Great Balls
             # sideways at a Fearow on 10 Sep 2026.
             if not await plate_on_screen(device, reads=SCROLL_GUARD_READS):
-                if await encounter_on_screen(device):
+                if await reopen_research_if_on_map(device, target_tab):
+                    scrolls = 0
+                    continue
+                if not await on_research_screen(device) and await encounter_on_screen(device):
                     # Something ball-shaped, with no Pokemon named over it.  Not
                     # a screen to throw at and not a screen to swipe on either,
                     # so back out of it and look again.
@@ -417,6 +607,7 @@ async def run_device(
                         )
                         return 1
                 await catch_awarded_android.clear_catch_screens(device, stray)
+                await reopen_research_if_on_map(device, target_tab)
                 continue
 
             # Nothing orange in view.  The rest of a research list lives below
@@ -450,6 +641,8 @@ async def run_device(
                 f"[{device.label}] Claimed {claimed}"
                 f"{'; caught it' if mon else ''}"
             )
+            if mon:
+                await reopen_research_if_on_map(device, target_tab)
             continue
 
         # The button is still orange and still sitting there, which means the

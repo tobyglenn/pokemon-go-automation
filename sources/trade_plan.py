@@ -50,7 +50,7 @@ DAILY_TRADES = 100
 GOOD_TAG = "98Plus"
 # Put in front of a species name.  `!#` leaves out every tagged Pokemon, 98Plus
 # and dontrade included; `!dontrade`, `!xs`, `!xl`, `!xxs`, `!xxl`, `!favorite`, `!purified`, and `!4*` keep protected ones home.
-TRADE_FILTER = "!#&!dontrade&!xs&!xl&!xxs&!xxl&!favorite&!shiny&!costume&!purified&!4*&!lucky&!shadow&!traded&"
+TRADE_FILTER = "!#&!dontrade&!xs&!xl&!xxs&!xxl&!favorite&!shiny&!costume&!background&!purified&!4*&!lucky&!shadow&!traded&"
 # Never propose trading these families out via raid trade plans (e.g. collector exclusives on receiver).
 EXCLUDED_FAMILIES: frozenset[str] = frozenset({"glimmet"})
 # Legendary and mythical families are never on the list, so they need no filter;
@@ -77,7 +77,9 @@ def good_term(family: Family) -> str:
 def trade_term(species: str, *, allow_costume: bool = False) -> str:
     # The species goes last: a long search overflows the field, which then
     # shows only its end, and the end has to say which species it is.
-    filters = TRADE_FILTER.replace("!costume&", "") if allow_costume else TRADE_FILTER
+    # Donors trade costumes and backgrounds like any spare; the receiver keeps both.
+    filters = (TRADE_FILTER.replace("!costume&", "").replace("!background&", "")
+               if allow_costume else TRADE_FILTER)
     return f"{filters}{species}"
 
 

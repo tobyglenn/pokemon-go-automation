@@ -23,6 +23,18 @@ class SpecialTradeScopeTests(unittest.TestCase):
                 self.assertEqual(special_trade_cli.main(["--local", "--plan"]), 0)
         main.assert_called_once_with(["--plan", "--local"])
 
+    def test_legendary_spare_preserves_the_reserve_and_trade_guards(self):
+        phone = SimpleNamespace(name="donor")
+        with mock.patch.object(special_trade, "LEGENDARIES", ("kyurem", "rayquaza")), \
+             mock.patch.object(special_trade.collect_trades, "count_queries_on_phone",
+                               mock.AsyncMock(return_value={"kyurem": 3, "rayquaza": 14})):
+            eligible = asyncio.run(special_trade.prepare_peer_legendaries(phone, 3))
+        self.assertEqual(set(eligible), {"rayquaza"})
+        stock = eligible["rayquaza"]
+        self.assertEqual((stock.species, stock.count), ("rayquaza", 14))
+        self.assertIn("!98Plus", stock.term)
+        self.assertIn("!#ToPower", stock.term)
+
 
 REPORT = """# gap
 

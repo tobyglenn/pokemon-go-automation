@@ -127,6 +127,61 @@ class SavedSearchTests(unittest.TestCase):
                 asyncio.run(saved.open_named_picker(phone, "ReceiverLucky", "!traded&148", image, []))
             submit.assert_not_awaited()
 
+    def test_a_proven_favorite_is_not_read_back_again_in_the_same_run(self):
+        image = Image.new("RGB", (720,1600))
+        phone = SimpleNamespace(name="receiver", ios=False, tap_box=mock.AsyncMock(),
+                                read=mock.AsyncMock(return_value=(image, [])))
+        term = "!#KeepOne&!98Plus&19-24"
+        with mock.patch.object(saved, "_PROVEN_NAMED", set()), \
+             mock.patch.object(saved.trade_local, "picker", return_value=True), \
+             mock.patch.object(saved, "_open_named_tile", mock.AsyncMock(return_value=(image, []))) as opened, \
+             mock.patch.object(saved, "_picker_or_storage_grid", return_value=True), \
+             mock.patch.object(collect, "_picker_search_field", return_value=box("Search", 10, 190)), \
+             mock.patch.object(saved, "editor_text", mock.AsyncMock(return_value=term)) as read_back, \
+             mock.patch.object(saved.asyncio, "sleep", mock.AsyncMock()), \
+             mock.patch.object(saved.trade_local, "submit", mock.AsyncMock()) as submit:
+            asyncio.run(saved.open_named_picker(phone, "TradeReturns", term, image, []))
+            asyncio.run(saved.open_named_picker(phone, "TradeReturns", term, image, []))
+        self.assertEqual(opened.await_count, 2)
+        self.assertEqual(read_back.await_count, 1)
+        self.assertEqual(submit.await_count, 1)
+
+    def test_guarded_picker_extends_only_the_verified_base_and_rechecks_the_full_filter(self):
+        image = Image.new("RGB", (720, 1600))
+        frame = (image, [])
+        base = "!traded&147"
+        term = base + "&!shadow&!costume"
+        phone = SimpleNamespace(name="donor", ios=False, tap_box=mock.AsyncMock(),
+                                target=SimpleNamespace(_adb=mock.Mock()), say=mock.Mock())
+        with mock.patch.object(saved, "_PROVEN_NAMED", set()) as proven, \
+             mock.patch.object(saved.trade_local, "picker", return_value=True), \
+             mock.patch.object(saved, "_open_named_tile", mock.AsyncMock(return_value=frame)), \
+             mock.patch.object(collect, "_picker_search_field", return_value=box("Search", 10, 190)), \
+             mock.patch.object(saved, "editor_text", mock.AsyncMock(side_effect=[base, term])), \
+             mock.patch.object(saved.asyncio, "sleep", mock.AsyncMock()), \
+             mock.patch.object(saved.trade_local, "type_text", mock.AsyncMock()) as type_text, \
+             mock.patch.object(saved.trade_local, "submit", mock.AsyncMock()), \
+             mock.patch.object(collect, "_wait_query_grid", mock.AsyncMock(return_value=frame)), \
+             mock.patch.object(collect, "remember_query") as remember:
+            self.assertEqual(asyncio.run(saved.open_named_picker(
+                phone, "LocalTrade", term, *frame, prepared_term=base)), frame)
+        type_text.assert_awaited_once_with(phone, "&!shadow&!costume")
+        remember.assert_called_once_with(phone, term)
+        self.assertFalse(proven)
+
+    def test_a_failed_check_is_never_remembered_as_proven(self):
+        image = Image.new("RGB", (720,1600))
+        phone = SimpleNamespace(name="donor", tap_box=mock.AsyncMock())
+        with mock.patch.object(saved, "_PROVEN_NAMED", set()) as proven, \
+             mock.patch.object(saved.trade_local, "picker", return_value=True), \
+             mock.patch.object(saved, "_open_named_tile", mock.AsyncMock(return_value=(image, []))), \
+             mock.patch.object(collect, "_picker_search_field", return_value=box("Search", 10, 190)), \
+             mock.patch.object(saved, "editor_text", mock.AsyncMock(return_value="!traded&147")), \
+             mock.patch.object(saved.asyncio, "sleep", mock.AsyncMock()):
+            with self.assertRaises(saved.starter.StepFailed):
+                asyncio.run(saved.open_named_picker(phone, "ReceiverLucky", "!traded&148", image, []))
+            self.assertFalse(proven)
+
     def test_visible_ios_return_dismisses_the_plain_drawer_keyboard(self):
         button = mock.Mock()
         driver = mock.Mock()
@@ -168,13 +223,83 @@ class SavedSearchTests(unittest.TestCase):
     def test_wrapped_staging_suffix_stays_distinct_from_original_and_its_count(self):
         image = Image.new("RGB", (355, 771))
         def line(name, y):
-            return SimpleNamespace(text=name, center_y=y, x=280)
+            return SimpleNamespace(text=name, center_y=y, x=280, center_x=298, width=40)
         lines = [line("Non-Raid", 550), line("new", 568), line("125", 587)]
         with mock.patch.object(saved, "icons", return_value=[(298, 505)]), \
              mock.patch.object(saved.gbl_vision, "recognize", return_value=lines):
             self.assertEqual(saved.favorite_tiles(image, []), [("Non-Raid new", (298, 505))])
             lines[:] = [line("Non-Raid", 550), line("18", 572)]
             self.assertEqual(saved.favorite_tiles(image, []), [("Non-Raid", (298, 505))])
+            # Wrapped two-line names like "TradeRetur" / "ns" at 0.178w must stay intact.
+            lines[:] = [line("TradeRetur", 550), line("ns", 569), line("1", 585)]
+            self.assertEqual(saved.favorite_tiles(image, []), [("TradeRetur ns", (298, 505))])
+
+    def test_named_tile_reuses_full_frame_boxes_before_crop_ocr(self):
+        image = Image.new("RGB", (1000, 2000))
+        boxes = [
+            collect.OCRBox("TradeRetur", 1.0, 740, 1890, 120, 24),
+            collect.OCRBox("ns", 1.0, 780, 1965, 40, 24),
+            collect.OCRBox("1", 1.0, 790, 2005, 20, 24),
+        ]
+        with mock.patch.object(saved, "icons", return_value=[(800, 1790)]), \
+             mock.patch.object(saved.gbl_vision, "recognize", side_effect=AssertionError("should not crop-OCR")):
+            hit = saved.named_tile(image, boxes, "", label="TradeReturns")
+        self.assertIsNotNone(hit)
+        self.assertEqual(saved._label_key(hit.text), "tradereturns")
+
+    def test_search_field_matches_leading_digit_for_bang_and_dot_for_bang(self):
+        from sources import clear_pokemon
+        term = "!98Plus&!dontrade&!favorite&!shiny&!4*&!lucky&!legendary"
+        boxes = [collect.OCRBox("198plus&!dontrade&!favorite&.shin", 1.0, 180, 340, 600, 40)]
+        self.assertTrue(clear_pokemon.search_field_matches_query(boxes, term, 2412))
+
+    def test_result_count_recovers_distorted_closing_paren_in_header_band(self):
+        from sources import clear_pokemon
+        self.assertEqual(clear_pokemon.result_count([collect.OCRBox("9(482łą", 1.0, 440, 174, 140, 38)], 2412), 482)
+        self.assertIsNone(clear_pokemon.result_count([collect.OCRBox("12:04", 1.0, 40, 40, 80, 30)], 2412))
+        self.assertIsNone(clear_pokemon.result_count([collect.OCRBox("(9/12", 1.0, 440, 174, 140, 38)], 2412))
+
+    def test_keyboard_up_detects_merged_gboard_rows(self):
+        from sources import starter
+        boxes = [
+            collect.OCRBox("asdfghjkl", 1.0, 40, 1800, 900, 60),
+            collect.OCRBox("z x cv bnm", 1.0, 120, 1950, 700, 60),
+            collect.OCRBox("?123", 1.0, 40, 2100, 120, 60),
+        ]
+        self.assertTrue(starter.keyboard_up(boxes))
+
+    def test_paste_ios_editor_accepts_case_insensitive_readback(self):
+        driver = mock.Mock(capabilities={"udid": "SE"})
+        term = "!98Plus&!#ToPower&!costume"
+        with mock.patch.object(saved, "_ios_editor_visible", return_value=True), \
+             mock.patch.object(saved.subprocess, "run"), \
+             mock.patch.object(saved.time, "sleep"), \
+             mock.patch.object(saved, "read_ios_editor", return_value=term.lower()):
+            self.assertTrue(saved._paste_ios_editor(driver, term))
+
+    def test_proven_recent_reuses_recent_tile_directly_until_invalidated(self):
+        image = Image.new("RGB", (720, 1600))
+        term = "!98Plus&!dontrade&!costume"
+        field = box("Search", 100, 260)
+        drawer = [box("Favorite", 20, 300), box("See More", 500, 300)]
+        expanded = [box("Recent", 20, 300), box("See Less", 500, 300)]
+        phone = SimpleNamespace(
+            name="donor-fast", ios=False, say=mock.Mock(),
+            tap=mock.AsyncMock(), tap_box=mock.AsyncMock(),
+            read=mock.AsyncMock(return_value=(image, drawer)),
+        )
+        collect.remember_query(phone, term)
+        phone._proven_recent_term = term
+        self.addCleanup(lambda: collect._recent_fallback.pop("donor-fast", None))
+        with mock.patch.object(saved, "_toggle", mock.AsyncMock(return_value=(image, expanded))), \
+             mock.patch.object(saved, "icons", return_value=[(112, 420)]), \
+             mock.patch.object(saved, "_verified_recent", mock.AsyncMock(side_effect=AssertionError("should fast-path"))), \
+             mock.patch.object(collect.asyncio, "sleep", mock.AsyncMock()):
+            used = asyncio.run(collect._use_query(phone, term, image, [field]))
+        self.assertTrue(used)
+        phone.tap.assert_awaited_once_with((112, 420), image)
+        collect.remember_query(phone, "!4*&distance-100")
+        self.assertIsNone(phone._proven_recent_term)
 
     def test_staged_names_fit_game_limit_and_distinguish_similar_favorites(self):
         labels = ["98%", "Far Trade", "Far Not 98", "PH1 Lucky", "PH1 Hundo", "PH1 Priority"]
@@ -385,6 +510,27 @@ class SavedSearchTests(unittest.TestCase):
         self.assertIsNone(candidate)
         phone.tap.assert_awaited_once_with(point,image)
         matches.assert_awaited_once()
+
+    def test_verified_recent_submits_native_query_without_reopening_drawer(self):
+        image = Image.new("RGB", (720, 1600))
+        term = "!98plus&!dontrade&147"
+        results = [box("(4)", 350, 140), box(term, 75, 310)]
+        point = (112, 420)
+        phone = SimpleNamespace(ios=False, tap=mock.AsyncMock(), tap_box=mock.AsyncMock(),
+                                read=mock.AsyncMock(side_effect=[(image, []), (image, results)]))
+        matches = mock.AsyncMock(return_value=True)
+        with (mock.patch.object(saved, "icons", return_value=[point]),
+              mock.patch.object(saved, "_picker_or_storage_grid", return_value=True),
+              mock.patch.object(saved.trade_local, "settle", mock.AsyncMock(return_value=(True, image, results))),
+              mock.patch.object(saved.trade_local, "submit", mock.AsyncMock()) as submit,
+              mock.patch.object(saved.asyncio, "sleep", mock.AsyncMock())):
+            candidate = asyncio.run(saved._verified_recent(
+                phone, term, None, image, [], matches, exact_editor=True, apply=True,
+            ))
+        self.assertTrue(candidate)
+        phone.tap.assert_awaited_once_with(point, image)
+        matches.assert_awaited_once()
+        submit.assert_awaited_once_with(phone)
 
     def test_clearing_filtered_storage_requires_unfiltered_grid(self):
         image = Image.new("RGB", (720,1600))

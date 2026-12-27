@@ -45,6 +45,22 @@ class TradeReceiptTests(unittest.TestCase):
         self.assertIsNone(trade._offer_signature(FRAME, row))
         self.assertIsNone(trade._offer_signature(FRAME, row + [first, second, box("Lucky Trade", 100, 220)]))
 
+    def test_a_cp_10_pokemon_shows_one_value_and_still_signs_the_offer(self):
+        row = [box("CONFIRM", 30, 590), box("100", 275, 590)]
+        floor = box("CP 10", 110, 230)
+        other = box("CP 331 - 400", 380, 1040)
+        self.assertIsNotNone(trade._offer_signature(FRAME, row + [floor, other]))
+        self.assertIsNone(trade._offer_signature(FRAME, row + [floor]))
+
+    def test_peer_confirmation_uses_coordinator_ocr_for_missing_ranges(self):
+        phone = mock.Mock()
+        partial = [box("CONFIRM", 30, 590), box("100", 275, 590)]
+        complete = partial + [box("CP 200 - 350", 110, 230), box("CP 70 - 101", 380, 1040)]
+        with mock.patch.object(trade.gbl_vision, "recognize", return_value=complete) as recognize:
+            self.assertEqual(asyncio.run(trade._confirmation_boxes(phone, FRAME, partial)), complete)
+            self.assertEqual(asyncio.run(trade._confirmation_boxes(phone, FRAME, complete)), complete)
+        recognize.assert_called_once_with(FRAME)
+
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
@@ -56,13 +72,15 @@ class TradeReceiptTests(unittest.TestCase):
         for key in self.names:
             p = mock.Mock()
             p.name = key
-            p.read = mock.AsyncMock(return_value=(FRAME, [box("CONFIRM", 30, 590), box("80", 275, 590)]))
+            p.read = mock.AsyncMock(return_value=(FRAME, [box("CONFIRM", 30, 590), box("80", 275, 590),
+                                                        box("CP 101 - 115", 70, 330), box("CP 202 - 234", 400, 990)]))
             p.tap_box = mock.AsyncMock()
             p.look = mock.AsyncMock(return_value=FRAME)
             p.save.return_value = root / (key + ".png")
             self.phones.append(p)
         for method in ("open_partner", "start_local", "choose", "press"):
-            self.stack.enter_context(mock.patch.object(trade, method, new_callable=mock.AsyncMock))
+            self.stack.enter_context(mock.patch.object(trade, method, new_callable=mock.AsyncMock,
+                                                       return_value=None))
         self.paths = trade._pending_files(self.names)
 
     def exchange(self, callback=None, **kwargs):
@@ -95,6 +113,27 @@ class TradeReceiptTests(unittest.TestCase):
         for phone in self.phones:
             phone.tap_box.assert_not_awaited()
 
+    def test_peer_offer_is_read_again_with_coordinator_ocr_after_budget_check(self):
+        phone = self.phones[0]
+        frame, complete = phone.read.return_value
+
+        def has_budget(_names, _cap):
+            phone.read.return_value = frame, complete[:-1]
+            return True
+
+        async def received(side, _partner, _special_ok, receipts, _offer):
+            receipts[side.name] = trade.TradeReceipt(side.save.return_value, "Gible", None)
+            return "CP110"
+
+        with mock.patch.object(trade.trade_history, "has_budget", side_effect=has_budget), \
+                mock.patch.object(trade.gbl_vision, "recognize", return_value=complete) as recognize, \
+                mock.patch.object(trade, "finish", side_effect=received):
+            receipts = self.exchange(daily_cap=100)
+        self.assertEqual(set(receipts), {"a", "b"})
+        recognize.assert_called_once_with(frame)
+        phone.tap_box.assert_awaited_once_with(complete[0], frame)
+        self.assertFalse(any(path.exists() for path in self.paths))
+
     def test_profile_only_then_restart_never_redispatch(self):
         with mock.patch.object(trade, "finish", new=mock.AsyncMock(return_value="?")):
             with self.assertRaises(trade.TradeOutcomeUnknown):
@@ -122,6 +161,56 @@ class TradeReceiptTests(unittest.TestCase):
             with self.assertRaises(trade.TradeOutcomeUnknown):
                 self.exchange(mock.Mock(side_effect=OSError("cannot append history")))
             self.assertTrue(all(path.exists() for path in self.paths))
+
+    def one_side_cancelled(self, cp, failure):
+        async def finish(phone, _partner, _special_ok, receipts, _offer):
+            if phone.name == "a":
+                receipts["a"] = trade.TradeReceipt(phone.save.return_value, "Snubbull", None, cp)
+                return cp
+            raise failure
+
+        recorded = []
+        with mock.patch.object(trade.trade_history, "has_budget", return_value=True), \
+                mock.patch.object(trade, "finish", side_effect=finish):
+            return self.exchange(recorded.append, daily_cap=100), recorded
+
+    def test_a_cancel_contradicted_by_a_matching_receipt_records_the_exchange(self):
+        # 6 Dec 2026: the SE received the Moto G's Snubbull inside the offered
+        # range while the Moto G read a cancelled trade.
+        result, recorded = self.one_side_cancelled("CP 110", trade.TradeCancelled("b: the game cancelled the trade"))
+        self.assertEqual(set(result), {"a"})
+        self.assertEqual(len(recorded), 1)
+        self.assertFalse(any(path.exists() for path in self.paths))
+
+    def test_a_cancel_with_a_receipt_outside_the_offered_range_still_needs_reconciliation(self):
+        for cp, failure in (("CP 300", trade.TradeCancelled("b: the game cancelled the trade")),
+                            ("CP/23", trade.TradeCancelled("b: the game cancelled the trade")),
+                            ("CP 110", trade.TradeRefused("b: answered NO"))):
+            with self.subTest(cp=cp, failure=type(failure).__name__):
+                with self.assertRaises(trade.TradeOutcomeUnknown):
+                    self.one_side_cancelled(cp, failure)
+                self.assertTrue(all(path.is_file() for path in self.paths))
+                for path in self.paths:
+                    path.unlink()
+
+    def test_receipt_cp_is_checked_against_the_range_this_phone_receives(self):
+        signature = (("cp 729 848", "cp 331 387"), 100, False)
+        receipt = lambda cp: trade.TradeReceipt(Path("r.png"), "Snubbull", None, cp)
+        self.assertTrue(trade.receipt_matches_offer(receipt("CP 768"), signature))
+        self.assertTrue(trade.receipt_matches_offer(receipt("•CP768"), signature))
+        self.assertFalse(trade.receipt_matches_offer(receipt("CP 350"), signature))
+        self.assertFalse(trade.receipt_matches_offer(receipt(None), signature))
+        self.assertFalse(trade.receipt_matches_offer(receipt("CP 768"), None))
+        self.assertTrue(trade.receipt_matches_offer(receipt("CP 10"), (("cp 10", "cp 331 387"), 100, False)))
+
+    def test_peer_receipt_ends_wait_on_a_profile_with_an_unreadable_name(self):
+        phone = self.phones[0]
+        phone.read.return_value = FRAME, [box("LOCAL", 300, 890), box("BATTLE", 560, 890)]
+        receipts = {"b": trade.TradeReceipt(Path("partner-receipt.png"), "Gible", None)}
+        result = asyncio.run(trade.finish(phone, "BetaTrain", receipts=receipts, offer=(100,)))
+        self.assertEqual(result, "?")
+        phone.read.assert_awaited_once()
+        phone.tap_box.assert_not_awaited()
 
     def lucky_screens(self, unmarked=None, price="80", nickname=False):
         self.details = {p.name: {"species": "Beldum", "dex": 374, "form": None, "cp": 200, "stock": 1,
@@ -338,3 +427,46 @@ class TradeReceiptTests(unittest.TestCase):
         self.assertTrue(trade.golden_trade_board(frame))
         frame.paste((106, 188, 244), (0, int(frame.height * .40), frame.width, int(frame.height * .65)))
         self.assertFalse(trade.golden_trade_board(frame))
+
+
+class DonorCosmeticTradeTests(unittest.TestCase):
+    """3 Dec: donors trade costumes and backgrounds; only the receiver keeps them."""
+
+    @staticmethod
+    def warning(*reasons):
+        from sources.trade_local import OCRBox
+        lines = ["Zamazenta", "CP 2688", "Are you sure you want to trade", "this Pokémon?",
+                 *reasons, "YES", "NO"]
+        return [OCRBox(text, 1.0, 100, 100 + 60 * i, 400, 40) for i, text in enumerate(lines)]
+
+    def test_a_background_only_warning_is_cosmetic(self):
+        from sources import trade_local
+        self.assertTrue(trade_local.cosmetic_warning(self.warning("Pokémon has a Special Background")))
+
+    def test_level_resets_are_never_cosmetic(self):
+        from sources import trade_local
+        self.assertFalse(trade_local.cosmetic_warning(self.warning("Mega Level will be reset")))
+        self.assertFalse(trade_local.cosmetic_warning(
+            self.warning("Pokémon has a Special Background", "Buddy Level will be reset")))
+
+    def test_max_move_passes_only_for_a_donor_allowed_it(self):
+        from sources import trade_local
+        boxes = self.warning("• Max Move levels will be reset", "Pokémon has a Special Background")
+        self.assertFalse(trade_local.cosmetic_warning(boxes))
+        self.assertTrue(trade_local.cosmetic_warning(boxes, max_move_ok=True))
+        # A Max Move reset on its own is not a cosmetic caveat.
+        self.assertFalse(trade_local.cosmetic_warning(
+            self.warning("• Max Move levels will be reset"), max_move_ok=True))
+
+    def test_donor_terms_drop_only_the_cosmetic_guards(self):
+        from sources import special_trade, trade_plan
+        term = special_trade.donor_term("legendary&zacian&!#&!favorite&!costume&!background&!purified")
+        self.assertEqual(term, "legendary&zacian&!#&!favorite&!purified")
+        donor = trade_plan.trade_term("Pikachu", allow_costume=True)
+        receiver = trade_plan.trade_term("Pikachu")
+        self.assertNotIn("!background", donor)
+        self.assertNotIn("!costume", donor)
+        self.assertIn("!background", receiver)
+        self.assertIn("!costume", receiver)
+        # The receiver still never gives a background legendary for a shiny.
+        self.assertIn("!background", special_trade.ender_legendary_term())

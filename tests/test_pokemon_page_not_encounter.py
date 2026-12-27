@@ -70,6 +70,14 @@ class PokemonPageTest(unittest.TestCase):
         for text in ("New Size Record", "NEW RECORD", "New XXL Record"):
             self.assertTrue(gbl_vision.size_record_visible([box(text, 0.5, 0.6)]))
 
+    def test_unknown_cp_encounter_plate_is_recognized(self):
+        """Altaria / CP ??? on OnePlus (8 Dec 2026) must still trigger reward catching."""
+        unknown_plate = box("Altaria / CP ???", 0.50, 0.31)
+        self.assertTrue(gbl_vision.encounter_plate_text(unknown_plate.text))
+        self.assertIs(gbl_vision.encounter_plate([unknown_plate], HEIGHT, WIDTH), unknown_plate)
+        self.assertIs(gbl_vision.encounter_plate([unknown_plate], HEIGHT), unknown_plate)
+        self.assertFalse(gbl_vision.battle_header_visible([unknown_plate], WIDTH, HEIGHT))
+
 
 if __name__ == "__main__":
     unittest.main()

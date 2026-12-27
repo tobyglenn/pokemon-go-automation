@@ -3,6 +3,7 @@ from __future__ import annotations
 from tests import support as _test_support
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from PIL import Image, ImageDraw
@@ -62,6 +63,32 @@ def rows_of(image: Image.Image) -> list[tuple[int, int]]:
 
 def strip(*states: str) -> list[str]:
     return list(states) + [EMPTY] * (5 - len(states))
+
+
+class RemovalSelectionTests(unittest.TestCase):
+    def test_fleet_grouped_and_repeated_device_arguments_select_the_same_phones(self):
+        fleet = SimpleNamespace(devices={
+            name: SimpleNamespace(identifier="fixture-" + name, platform="android")
+            for name in ("a", "b", "c")
+        })
+        with patch("sources.pokemon_fleet.load_fleet", return_value=fleet):
+            for selection in [
+                ["--devices", "a", "b", "c"],
+                ["--devices", "a", "--devices", "b", "--devices", "c"],
+                ["--devices", "a", "b", "--devices", "c"],
+            ]:
+                with self.subTest(selection=selection):
+                    args = remove.parse_args([*selection, "--limit", "7"])
+                    self.assertEqual(args.devices, ["fixture-a", "fixture-b", "fixture-c"])
+                    self.assertEqual(args.limit, 7)
+                    self.assertFalse(args.confirm_remove)
+
+    def test_bad_explicit_selection_never_broadens_to_every_phone(self):
+        for selection in [[""], [" "], ["all", "a"]]:
+            with self.subTest(selection=selection), patch("sys.stderr"), self.assertRaises(SystemExit):
+                remove.parse_args(["--devices", *selection, "--confirm-remove"])
+        self.assertIsNone(remove.parse_args([]).devices)
+        self.assertIsNone(remove.parse_args(["--devices", "all"]).devices)
 
 
 class HeartCountTests(unittest.TestCase):

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from tests import support as _test_support
 
+import asyncio
+import gzip
 from pathlib import Path
+import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -13,6 +16,26 @@ from PIL import Image, ImageDraw
 from sources import gbl_android, gbl_day, gbl_home_recovery, gbl_ios, gbl_vision
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / 'config'
+
+
+class USBFrameTests(unittest.TestCase):
+    def test_lossless_frames_and_missing_compressor_fall_back_to_raw(self):
+        target = gbl_home_recovery.AndroidTarget("phone", "usb")
+        target.fast_usb_screens = True
+        target._last_raw_png = (1, b"previous frame")
+        raw = struct.pack("<4I", 2, 1, 1, 0) + bytes((10, 20, 30, 255, 60, 70, 80, 255))
+        def reply(data):
+            return SimpleNamespace(returncode=0, stdout=data)
+        with patch.object(target, "_adb", side_effect=[reply(raw), reply(gzip.compress(raw)),
+                                                       reply(b"bad output"), reply(raw)]) as adb, \
+             patch.object(gbl_home_recovery, "time", SimpleNamespace(
+                 monotonic=iter([0, 1, 2, 2.5, 3, 4, 5]).__next__)):
+            frames = [asyncio.run(target.screenshot()) for _ in range(3)]
+        self.assertTrue(all(list(im.getdata()) == [(10, 20, 30), (60, 70, 80)] for im in frames))
+        self.assertIn("gzip -1", adb.call_args_list[1].args[-1])
+        self.assertEqual(adb.call_args_list[-1].args, ("exec-out", "screencap"))
+        self.assertFalse(target._usb_gzip)
+        self.assertIsNone(target._last_raw_png)
 
 
 def frame(width: int = 720, height: int = 1600, background=(60, 90, 50)):
@@ -598,6 +621,15 @@ class MenuDiscTests(unittest.TestCase):
 
 
 class PhoneNeedsWakeTests(unittest.TestCase):
+    def test_dozing_and_modern_keyguard_require_wake(self) -> None:
+        self.assertTrue(gbl_home_recovery.phone_needs_wake("mWakefulness=Dozing", ""))
+        self.assertTrue(gbl_home_recovery.phone_needs_wake(
+            "mWakefulness=Awake", "KeyguardServiceDelegate\n  showing=true"
+        ))
+        self.assertFalse(gbl_home_recovery.phone_needs_wake(
+            "mWakefulness=Awake", "KeyguardStateMonitor\n  mIsShowing=false"
+        ))
+
     def test_android_10_keyguard_without_is_keyguard_showing(self) -> None:
         from sources import gbl_home_recovery as h
         self.assertTrue(h.phone_needs_wake("mWakefulness=Awake", "KeyguardServiceDelegate\n  showingAndNotOccluded=true"))
@@ -619,3 +651,110 @@ class PokeballCentreTests(unittest.TestCase):
         ball = gbl_home_recovery.find_pokeball(image)
         self.assertIsNotNone(ball)
         self.assertGreater(ball[1], 2200)
+
+
+class PartyPlayRecoveryTests(unittest.TestCase):
+    """Continue Party Play? must be cleared via REJOIN PARTY before or after tapping the pokeball."""
+
+    def test_recover_dismisses_party_play_before_walking(self) -> None:
+        party = Image.new("RGB", (720, 1600), (46, 118, 122))
+        map_img = Image.new("RGB", (720, 1600), (100, 150, 100))
+        menu_img = Image.new("RGB", (720, 1600), MENU_GREEN)
+        gbl_img = Image.new("RGB", (720, 1600), (240, 240, 240))
+
+        class SequencedTarget(FakeTarget):
+            def __init__(self) -> None:
+                super().__init__(party)
+                self.frames = [party, map_img, menu_img, gbl_img]
+
+            async def screenshot(self) -> Image.Image:
+                return self.frames[min(len(self.taps), len(self.frames) - 1)]
+
+        target = SequencedTarget()
+        with tempfile.TemporaryDirectory() as shots, \
+                patch.object(gbl_home_recovery, "SETTLE_TIMEOUT", 0), \
+                patch.object(gbl_home_recovery, "gbl_card_confirmed", return_value=False), \
+                patch.object(gbl_home_recovery, "safety_notice_ok", return_value=None), \
+                patch.object(gbl_home_recovery, "party_play_rejoin",
+                             side_effect=lambda img: [360, 871] if img is party else None), \
+                patch.object(gbl_home_recovery, "find_pokeball",
+                             side_effect=lambda img: [359, 1498] if img is map_img else None), \
+                patch.object(gbl_home_recovery, "main_menu_open",
+                             side_effect=lambda img: img is menu_img), \
+                patch.object(gbl_home_recovery, "find_menu_battle", return_value=[561, 988]), \
+                patch.object(gbl_home_recovery, "gbl_card_reached",
+                             side_effect=lambda img: img is gbl_img):
+            steps = gbl_day.asyncio.run(gbl_home_recovery.recover(target, Path(shots)))
+        self.assertEqual(target.taps, [[360, 871], [359, 1498], [561, 988]])
+        self.assertTrue(steps[-1].ok)
+        self.assertEqual(steps[-1].name, "GO BATTLE LEAGUE")
+
+    def test_recover_clears_party_play_that_pops_up_after_pokeball_tap(self) -> None:
+        map_img = Image.new("RGB", (720, 1600), (100, 150, 100))
+        party = Image.new("RGB", (720, 1600), (46, 118, 122))
+        menu_img = Image.new("RGB", (720, 1600), MENU_GREEN)
+        gbl_img = Image.new("RGB", (720, 1600), (240, 240, 240))
+
+        class SequencedTarget(FakeTarget):
+            def __init__(self) -> None:
+                super().__init__(map_img)
+                # Tap 0: pokeball -> party popup; Tap 1: REJOIN -> map; Tap 2: pokeball -> menu; Tap 3: BATTLE -> gbl
+                self.frames = [map_img, party, map_img, menu_img, gbl_img]
+
+            async def screenshot(self) -> Image.Image:
+                return self.frames[min(len(self.taps), len(self.frames) - 1)]
+
+        target = SequencedTarget()
+        with tempfile.TemporaryDirectory() as shots, \
+                patch.object(gbl_home_recovery, "SETTLE_TIMEOUT", 0), \
+                patch.object(gbl_home_recovery, "gbl_card_confirmed", return_value=False), \
+                patch.object(gbl_home_recovery, "safety_notice_ok", return_value=None), \
+                patch.object(gbl_home_recovery, "party_play_rejoin",
+                             side_effect=lambda img: [360, 871] if img is party else None), \
+                patch.object(gbl_home_recovery, "find_pokeball",
+                             side_effect=lambda img: [359, 1498] if img is map_img else None), \
+                patch.object(gbl_home_recovery, "main_menu_open",
+                             side_effect=lambda img: img is menu_img), \
+                patch.object(gbl_home_recovery, "find_menu_battle", return_value=[561, 988]), \
+                patch.object(gbl_home_recovery, "gbl_card_reached",
+                             side_effect=lambda img: img is gbl_img):
+            steps = gbl_day.asyncio.run(gbl_home_recovery.recover(target, Path(shots)))
+        self.assertEqual(target.taps, [[359, 1498], [360, 871], [359, 1498], [561, 988]])
+        self.assertTrue(steps[-1].ok)
+        self.assertEqual(steps[-1].name, "GO BATTLE LEAGUE")
+
+
+class PokeballBesideRedAndWhitePokemonTests(unittest.TestCase):
+    """moto-g, 22 Dec 2026: a Hisuian Growlithe stood against the ball."""
+
+    def frame(self, ball=True):
+        from PIL import Image, ImageDraw
+        image = Image.new("RGB", (720, 1600), (120, 200, 150))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((240, 1440, 330, 1500), fill=(230, 60, 40))  # running into the ball
+        draw.rectangle((240, 1501, 330, 1590), fill=(250, 250, 250))
+        if ball:
+            draw.pieslice((318, 1452, 402, 1536), 180, 360, fill=(240, 50, 60))
+            draw.pieslice((318, 1452, 402, 1536), 0, 180, fill=(250, 250, 250))
+        return image
+
+    def test_the_ball_is_found_where_it_is_drawn(self):
+        runs_x = gbl_home_recovery._pokeball_by_runs(self.frame())[0]
+        self.assertGreater(abs(runs_x - 360), 15)  # the colour runs alone are dragged aside
+        x, y = gbl_home_recovery.find_pokeball(self.frame())
+        self.assertLessEqual(abs(x - 360), 8)
+        self.assertLessEqual(abs(y - 1494), 10)
+
+    def test_the_shape_check_needs_a_ball(self):
+        self.assertIsNone(gbl_home_recovery._centred_pokeball(self.frame(ball=False)))
+
+    def test_dimmed_map_white_is_still_recognized(self):
+        # Samsung (22 Dec 2026) kept dimAmount=0.18 active over the map, dimming
+        # the Poké Ball's white half to (214, 214, 214), which caused go_home()
+        # to press BACK and reopen "Do you want to exit Pokémon GO?" repeatedly.
+        image = Image.new("RGB", (720, 1600), (31, 82, 138))
+        draw = ImageDraw.Draw(image)
+        draw.pieslice((318, 1452, 402, 1536), 180, 360, fill=(214, 48, 58))
+        draw.pieslice((318, 1452, 402, 1536), 0, 180, fill=(214, 214, 214))
+        self.assertTrue(gbl_home_recovery.on_map(image))
+        self.assertFalse(gbl_home_recovery._near_white((180, 214, 214)))

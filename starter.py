@@ -3,13 +3,22 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import time
 
 from sources import fleet_entrypoint, pokemon_fleet, starter
 
 
-def _run_phase(forwarded: list[str], phase_steps: list[str], *, no_sleep: bool, label: str) -> int:
-    phase_args = starter.phase_arguments(forwarded, phase_steps, no_sleep=no_sleep)
+def _session_arguments(session: str, day_steps: list[str]) -> list[str]:
+    # Each computer remembers which phones its earlier phases ran; a phone
+    # plugged in later runs those steps first (user, 18 Dec).
+    return ["--session", session, "--day-steps", *day_steps]
+
+
+def _run_phase(forwarded: list[str], phase_steps: list[str], *, no_sleep: bool, label: str,
+               session: list[str]) -> int:
+    phase_args = [*starter.phase_arguments(forwarded, phase_steps, no_sleep=no_sleep), *session]
     try:
         return fleet_entrypoint.run_all_machines("starter.py", phase_args)
     except pokemon_fleet.FleetError as exc:
@@ -41,6 +50,8 @@ def _run_all_machines(forwarded: list[str]) -> int:
     if "special" not in args.steps or args.dry_run or len(machines) <= 1:
         return fleet_entrypoint.run_all_machines("starter.py", forwarded)
 
+    if "goplus" in args.skip:
+        forwarded = [*forwarded, "--no-hourly-goplus"]
     before, after = starter.split_around_special(args.steps)
     fleet_entrypoint.apply_local_environment()
     should_special, skip_reason = starter.special_selected(args)
@@ -56,12 +67,13 @@ def _run_all_machines(forwarded: list[str]) -> int:
         )
 
     failed = 0
+    session = _session_arguments(f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}", args.steps)
     if before:
-        failed |= _run_phase(forwarded, before, no_sleep=True, label="pre-special")
+        failed |= _run_phase(forwarded, before, no_sleep=True, label="pre-special", session=session)
     report = starter.run_special_coordinator(args)
     failed |= int(not report.ok)
     if after:
-        failed |= _run_phase(forwarded, after, no_sleep=args.no_sleep, label="post-special")
+        failed |= _run_phase(forwarded, after, no_sleep=args.no_sleep, label="post-special", session=session)
     return 1 if failed else 0
 
 
@@ -69,6 +81,14 @@ def main(arguments: list[str] | None = None) -> int:
     argv = fleet_entrypoint.apply_registry_override(
         list(sys.argv[1:] if arguments is None else arguments)
     )
+    if "--join" in argv:
+        # Hand phones to the starter already running on this computer.
+        names = [value for value in argv[argv.index("--join") + 1:] if not value.startswith("-")]
+        if not names:
+            print("usage: starter.py --join NAME [NAME ...]", file=sys.stderr)
+            return 2
+        fleet_entrypoint.apply_local_environment()
+        return starter.request_join(names)
     helping = any(value in {"--help", "-h"} for value in argv)
     local = fleet_entrypoint.local_requested(argv)
     forwarded = fleet_entrypoint.clean_scope_flags(argv)

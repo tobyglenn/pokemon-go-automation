@@ -21,11 +21,20 @@ from PIL import Image, ImageOps
 from . import clear_pokemon, config_paths, gbl_vision, starter, trade_local
 
 
+
+def _forget_applied_search(phone) -> None:
+    """Any typed search ends the trade picker's remembered search (collect_trades._still_applied)."""
+    try:
+        phone._applied_picker_term = None
+    except AttributeError:
+        pass
+
 def _ios_editor_visible(driver):
     from appium.webdriver.common.appiumby import AppiumBy
     return bool(driver.find_elements(AppiumBy.ACCESSIBILITY_ID, "Clear text") or
                 driver.find_elements(AppiumBy.IOS_PREDICATE,
-                    "(type == 'XCUIElementTypeKeyboard' OR type == 'XCUIElementTypeToolbar') AND visible == 1"))
+                    "(type == 'XCUIElementTypeKeyboard' OR type == 'XCUIElementTypeToolbar' "
+                    "OR type == 'XCUIElementTypeKey') AND visible == 1"))
 
 
 def _copy_ios_selection(driver):
@@ -68,8 +77,12 @@ def read_ios_editor(driver):
     # Copy the focused selection and require a fresh device pasteboard revision
     # before reading it. This also handles searches wider than the screen.
     udid = driver.capabilities.get("udid") or driver.capabilities.get("appium:udid")
-    if not udid or not _ios_editor_visible(driver):
+    if not udid:
         return unavailable("native keyboard/toolbar unavailable")
+    if not _ios_editor_visible(driver):
+        time.sleep(.45)
+        if not _ios_editor_visible(driver):
+            return unavailable("native keyboard/toolbar unavailable")
     command = ["xcrun", "devicectl", "device", "pasteboard"]
     device = ["--device", udid, "--timeout", "5"]
 
@@ -95,6 +108,7 @@ def read_ios_editor(driver):
         # for a preexisting Handoff clipboard. Read only the new local game's
         # selection, then require a second confirmed Copy revision.
         copy_focused()
+        time.sleep(.15)
         try:
             before = revision()
         except subprocess.CalledProcessError:
@@ -102,11 +116,14 @@ def read_ios_editor(driver):
                 return unavailable("could not establish a local game selection")
             before = revision()
         copy_focused()
+        time.sleep(.15)
         copied = revision()
         if copied == before:
             # The SE may acknowledge the hardware shortcut before UIKit has
             # copied the focused text into the revision CoreDevice reads.
             time.sleep(.25)
+            copy_focused()
+            time.sleep(.15)
             copied = revision()
             if copied == before:
                 if not _copy_ios_selection(driver):
@@ -124,6 +141,7 @@ def read_ios_editor(driver):
 def _paste_ios_editor(driver, term):
     udid = driver.capabilities.get("udid") or driver.capabilities.get("appium:udid")
     if not udid or not _ios_editor_visible(driver):
+        driver._pogo_editor_reason = "editor not visible before paste"
         return False
     try:
         subprocess.run(["xcrun", "devicectl", "device", "pasteboard", "copy", "--device", udid,
@@ -132,8 +150,18 @@ def _paste_ios_editor(driver, term):
         driver.execute_script("mobile: keys", {"keys": [
             {"key": "a", "modifierFlags": 16}, {"key": "v", "modifierFlags": 16},
         ]})
-        return read_ios_editor(driver) == term
-    except (OSError, subprocess.SubprocessError):
+        time.sleep(.5)
+        actual = read_ios_editor(driver)
+        if actual is None:
+            time.sleep(.6)
+            actual = read_ios_editor(driver)
+        if _same_query(actual, term):
+            return True
+        if actual is not None:
+            driver._pogo_editor_reason = f"paste readback mismatch ({len(actual)}/{len(term)} chars)"
+        return False
+    except (OSError, subprocess.SubprocessError) as exc:
+        driver._pogo_editor_reason = f"paste error ({type(exc).__name__}: {exc})"
         return False
 
 
@@ -186,6 +214,7 @@ async def _ios_pasteboard_turn():
 
 async def paste_ios_editor(phone, term):
     """Replace the active Unity search in one paste and verify the complete result."""
+    _forget_applied_search(phone)
     async with _ios_pasteboard_turn():
         dev = phone.target.device
         if hasattr(dev, "paste_editor"):
@@ -223,23 +252,38 @@ def _label_key(label):
     return "".join(label.casefold().split())
 
 
+def _tile_label(image, x, y, *, precomputed_boxes=None):
+    w = image.width
+    rect = (max(0, round(x - .113*w)), round(y + .09*w),
+            min(w, round(x + .113*w)), min(image.height, round(y + .23*w)))
+    if rect[3] <= rect[1]:
+        return None
+    if precomputed_boxes is not None:
+        lines = sorted(
+            (b for b in precomputed_boxes
+             if rect[0] <= b.center_x <= rect[2] and rect[1] <= b.center_y <= rect[3]
+             and b.width <= .22 * w),
+            key=lambda b: (b.center_y, b.x),
+        )
+    else:
+        lines = sorted(gbl_vision.recognize(image, rect), key=lambda b: (b.center_y, b.x))
+    # Wrapped favorite names (e.g. "TradeRetur" / "ns", "TradeEvolv" / "e", or
+    # "Non-Raid" / "new") sit between 0.177w and 0.22w; numeric counts sit in
+    # the same band but match `_count_token`.
+    parts = [line.text.strip() for line in lines if line.text.strip() and
+             (line.center_y < y + .177*w or
+              (_count_token(line.text) is None and line.center_y < y + .22*w))]
+    return " ".join(parts)
+
+
 def favorite_tiles(image, boxes, *, scrolled=False):
     """Read each magnifier's own label; whole-frame OCR often merges four labels."""
     points = icons(image, boxes, "favorite", scrolled=scrolled)
     tiles = []
     for x, y in points:
-        w = image.width
-        rect = (max(0, round(x - .113*w)), round(y + .09*w),
-                min(w, round(x + .113*w)), min(image.height, round(y + .23*w)))
-        if rect[3] <= rect[1]:
-            continue
-        lines = sorted(gbl_vision.recognize(image, rect), key=lambda b: (b.center_y, b.x))
-        # On a tall iPhone the staging suffix can wrap just below the
-        # one-line label cutoff, at almost the same height as numeric counts.
-        parts = [line.text.strip() for line in lines if line.text.strip() and
-                 (line.center_y < y + .177*w or
-                  (line.text.strip().casefold() == "new" and line.center_y < y + .22*w))]
-        tiles.append((" ".join(parts), (x, y)))
+        shown = _tile_label(image, x, y)
+        if shown is not None:
+            tiles.append((shown, (x, y)))
     return tiles
 
 
@@ -400,7 +444,8 @@ async def _open_named_tile(phone, label, term, image, boxes):
         return any(heading(labels, h) for h in ("see more", "see less", "recommended", "recent", "favorite"))
 
     for attempt in range(2):
-        if not drawer(boxes):
+        opened_fresh = not drawer(boxes)
+        if opened_fresh:
             if attempt:
                 break
             field = _picker_search_field(image, boxes)
@@ -410,7 +455,7 @@ async def _open_named_tile(phone, label, term, image, boxes):
         else:
             image, boxes = await _top_of_favorites(phone, image, boxes)
             image, boxes = await compact_drawer(phone, image, boxes)
-        if not phone.ios and drawer(boxes):
+        if not phone.ios and drawer(boxes) and not (opened_fresh and attempt == 0):
             adb = phone.target._adb
             ime = await asyncio.to_thread(adb, "shell", "dumpsys input_method")
             if re.search(r"\bmInputShown=true\b", ime.stdout or ""):
@@ -418,11 +463,12 @@ async def _open_named_tile(phone, label, term, image, boxes):
                 # even though Unity can report a tile underneath it. Back only
                 # when Android confirms its IME is visible, then locate anew.
                 await asyncio.to_thread(adb, "shell", "input keyevent KEYCODE_BACK")
-                await asyncio.sleep(.5)
+                await asyncio.sleep(.35)
                 image, boxes = await phone.read()
                 if not drawer(boxes):
                     continue
-        image, boxes = await _top_of_favorites(phone, image, boxes)
+        if not opened_fresh:
+            image, boxes = await _top_of_favorites(phone, image, boxes)
         image, boxes, tile = await find_in_favorites(phone, image, boxes, term, label=label)
         if tile is None:
             raise starter.StepFailed(f"{phone.name}: saved favorite {label!r} is missing")
@@ -430,7 +476,7 @@ async def _open_named_tile(phone, label, term, image, boxes):
         ok, image, boxes = await trade_local.settle(
             phone, lambda i,b: trade_local.expired(b) or _picker_or_storage_grid(i,b), 4)
         if trade_local.expired(boxes):
-            break
+            raise trade_local.TradeExpired(phone.name)
         if ok:
             return image, boxes
         if not drawer(boxes):
@@ -461,25 +507,71 @@ async def open_named_storage(phone, label, expected_term):
     return image, boxes
 
 
-async def open_named_picker(phone, label, expected_term, image, boxes):
-    """Select the existing named trade filter and prove it without changing saved searches."""
-    from .collect_trades import _picker_search_field
+# (handset, label, query) favorites already proven this run. Nothing edits a
+# pinned favorite mid-run, so later trades open it and pick at once: reading
+# the 732-character TradeReturns query back and submitting it again ran ph-1's
+# search over ~9,000 Pokémon twice per trade (a 53-67 s pick, 26 Nov).
+_PROVEN_NAMED: set[tuple[str, str, str]] = set()
 
+
+async def open_named_picker(phone, label, expected_term, image, boxes, *, prepared_term=None):
+    """Select the existing named trade filter and prove it without changing saved searches."""
+    _forget_applied_search(phone)
+    from . import collect_trades
+
+    image, boxes = await trade_local.reopen_picker(phone, image, list(boxes))
+    if trade_local.expired(boxes):
+        raise trade_local.TradeExpired(phone.name)
     if not trade_local.picker(image, list(boxes)) or heading(boxes, "tags") or heading(boxes, "eggs"):
         raise starter.StepFailed(f"{phone.name}: no trade picker to open {label!r}")
+    proven = (getattr(phone, "transport_name", phone.name), label, expected_term.strip().casefold())
     image, boxes = await _open_named_tile(phone, label, expected_term, image, boxes)
-    field = _picker_search_field(image, boxes)
+    if proven in _PROVEN_NAMED:
+        return image, boxes
+    field = collect_trades._picker_search_field(image, boxes)
     if field is None:
         raise starter.StepFailed(f"{phone.name}: could not read the active {label!r} filter")
     await phone.tap_box(field, image)
-    await asyncio.sleep(0.7)
+    await asyncio.sleep(0.45)
     value = await editor_text(phone)
-    if not _same_query(value, expected_term):
-        raise starter.StepFailed(f"{phone.name}: {label!r} did not match its expected saved filter")
+    extended = not _same_query(value, expected_term)
+    if extended:
+        if not (_same_query(value, prepared_term) and expected_term.startswith(prepared_term + "&")):
+            raise starter.StepFailed(f"{phone.name}: {label!r} did not match its expected saved filter")
+        if phone.ios:
+            verified = await paste_ios_editor(phone, expected_term)
+        else:
+            await asyncio.to_thread(phone.target._adb, "shell", "input keyevent KEYCODE_MOVE_END")
+            await trade_local.type_text(phone, expected_term[len(prepared_term):])
+            actual = None
+            verified = False
+            deadline = time.monotonic() + 3.5
+            while True:
+                actual = await editor_text(phone)
+                if _same_query(actual, expected_term):
+                    verified = True
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.4)
+        if not verified:
+            if phone.ios:
+                reason = getattr(getattr(getattr(phone, "target", None), "device", None), "driver", None)
+                detail = getattr(reason, "_pogo_editor_reason", "") if reason is not None else ""
+            else:
+                detail = f"editor had {len(actual)}/{len(expected_term)} chars" if actual is not None else "editor unreadable"
+            suffix = f" ({detail})" if detail else ""
+            raise starter.StepFailed(f"{phone.name}: could not apply the full trade filters to {label!r}{suffix}")
     if phone.ios:
         await clear_pokemon._ios_tap_done(phone)
     else:
         await trade_local.submit(phone)
+    if extended:
+        frame = await collect_trades._wait_query_grid(phone, expected_term)
+        collect_trades.remember_query(phone, expected_term)
+        phone.say(f"verified {label} with {len(expected_term) - len(prepared_term)} additional filter characters")
+        return frame
+    _PROVEN_NAMED.add(proven)
     image, boxes = await phone.read()
     if _picker_or_storage_grid(image, boxes) and not heading(boxes, "tags") and not heading(boxes, "eggs"):
         return image, boxes
@@ -490,11 +582,33 @@ def heading(boxes, name):
     return starter.find_box(boxes, name.casefold(), exact=True)
 
 
+# Last seen icon index per normalized label so repeated lookups check that tile
+# first (0–1 crop OCR instead of all 12 icons).
+_LABEL_INDEX_HINT: dict[str, int] = {}
+
+
 def named_tile(image, boxes, term, *, scrolled=False, label=None):
     """Resolve merged OCR rows by reading each column separately when necessary."""
     if label is not None:
-        for shown, (x, y) in favorite_tiles(image, boxes, scrolled=scrolled):
-            if _label_key(shown) == _label_key(label):
+        wanted = _label_key(label)
+        points = icons(image, boxes, "favorite", scrolled=scrolled)
+        # Fast path: reuse already-computed full-frame OCR boxes when unmerged.
+        for idx, (x, y) in enumerate(points):
+            shown = _tile_label(image, x, y, precomputed_boxes=boxes)
+            if shown and _label_key(shown) == wanted:
+                _LABEL_INDEX_HINT[wanted] = idx
+                return gbl_vision.OCRBox(shown, 1., x - 2, y - 2, 4, 4)
+        # Fallback: crop-OCR icons one by one, trying the last-seen slot first.
+        order = list(range(len(points)))
+        hint = _LABEL_INDEX_HINT.get(wanted)
+        if hint is not None and 0 <= hint < len(points):
+            order.remove(hint)
+            order.insert(0, hint)
+        for idx in order:
+            x, y = points[idx]
+            shown = _tile_label(image, x, y)
+            if shown and _label_key(shown) == wanted:
+                _LABEL_INDEX_HINT[wanted] = idx
                 return gbl_vision.OCRBox(shown, 1., x - 2, y - 2, 4, 4)
         return None
     alias = name_for(term)
@@ -663,6 +777,8 @@ async def _top_of_favorites(phone, image, boxes):
     for _ in range(12):
         if heading(boxes, "see more") or heading(boxes, "see less"):
             return image, boxes
+        if trade_local.picker_collapsed(boxes):
+            raise starter.StepFailed(f"{phone.name}: the trade picker closed while opening saved searches")
         signature = tuple((b.text, round(b.center_y / image.height, 2)) for b in boxes
                           if image.height * .23 < b.center_y < image.height * .88)
         if signature == previous:
@@ -787,7 +903,8 @@ async def _exit_filtered_storage(phone, field, grid, *, reopen):
     return image, field
 
 
-async def _verified_recent(phone, term, count, image, boxes, editor_matches, *, exact_editor=False):
+async def _verified_recent(phone, term, count, image, boxes, editor_matches, *,
+                           exact_editor=False, apply=False):
     """Verify the selected Recent's underlying filter before pinning it."""
     for index in range(4 if exact_editor else 1):
         recent = icons(image, boxes, "recent")
@@ -805,9 +922,17 @@ async def _verified_recent(phone, term, count, image, boxes, editor_matches, *, 
             return None
         field = clear_pokemon._storage_search_field(grid, results)
         await phone.tap_box(field, grid)
-        await asyncio.sleep(.8)
+        await asyncio.sleep(.45)
         image, boxes = await phone.read()
         matched = await editor_matches(phone, term, image, boxes)
+        if matched and apply:
+            if getattr(phone, "ios", False):
+                await clear_pokemon._ios_tap_done(phone)
+            else:
+                await trade_local.submit(phone)
+            image, boxes = await phone.read()
+            if _picker_or_storage_grid(image, boxes):
+                return True
         if not matched and not exact_editor:
             return None
         if heading(boxes, "see more"):

@@ -1,5 +1,6 @@
 """Public commands fan out to the configured hosts; workers stay local."""
 from __future__ import annotations
+import json
 import os
 from pathlib import Path
 import shlex
@@ -8,6 +9,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from typing import Callable, Sequence
 from . import config_paths, device_owners, fleet_watchdog, pokemon_fleet
 
@@ -37,25 +39,48 @@ def has_option(arguments: Sequence[str], option: str) -> bool:
 
 def _multi_option_values(arguments: Sequence[str], option: str) -> list[str] | None:
     values = list(arguments)
-    for index, value in enumerate(values):
+    result: list[str] | None = None
+    index = 0
+    while index < len(values):
+        value = values[index]
         if value == option or value.startswith(option + "="):
-            result = [value.split("=", 1)[1]] if "=" in value else []
-            for following in values[index + 1:]:
-                if following.startswith("-"):
-                    break
-                result.append(following)
-            return result
-    return None
+            if result is None:
+                result = []
+            if "=" in value:
+                result.append(value.split("=", 1)[1])
+                index += 1
+                continue
+            index += 1
+            while index < len(values) and not values[index].startswith("-"):
+                result.append(values[index])
+                index += 1
+            continue
+        index += 1
+    return result
 
 def _replace_multi_option(arguments: Sequence[str], option: str, values: Sequence[str]) -> list[str]:
-    result = list(arguments)
-    for index, value in enumerate(result):
+    result: list[str] = []
+    replaced = False
+    index = 0
+    arguments_list = list(arguments)
+    while index < len(arguments_list):
+        value = arguments_list[index]
         if value == option or value.startswith(option + "="):
-            end = index + 1
-            while end < len(result) and not result[end].startswith("-"):
-                end += 1
-            return [*result[:index], option, *values, *result[end:]]
-    return [option, *values, *result]
+            if not replaced:
+                result.extend([option, *values])
+                replaced = True
+            if "=" in value:
+                index += 1
+                continue
+            index += 1
+            while index < len(arguments_list) and not arguments_list[index].startswith("-"):
+                index += 1
+            continue
+        result.append(value)
+        index += 1
+    if not replaced:
+        return [option, *values, *result]
+    return result
 
 
 VALUE_OPTIONS = {
@@ -114,6 +139,13 @@ def operation_arguments(operation: str, arguments: Sequence[str]) -> list[str]:
     if operation == "gifts":
         if not has_option(forwarded, "--count") and not has_option(forwarded, "--all"):
             forwarded.append("--all")
+    if operation == "delete" and not has_option(forwarded, "--count") and not has_option(forwarded, "--all"):
+        # The bare public command clears whatever each phone has filtered on
+        # screen. Each worker still refuses a phone that is not on a
+        # filtered storage list, so an idle phone is skipped, never emptied.
+        forwarded.append("--all")
+        if not has_option(forwarded, "--plan"):
+            forwarded.append("--confirm-delete")
     return forwarded
 
 
@@ -134,6 +166,56 @@ def apply_registry_override(arguments: Sequence[str]) -> list[str]:
             break
     return result
 
+def _transport_mode() -> str:
+    return os.environ.get("POGO_FLEET_TRANSPORT", "").strip().lower()
+
+
+def active_peer_bridges() -> dict[str, dict[str, str]]:
+    """Peer PoGO Fleet app bridges published by the local macOS host app."""
+    peers_file = os.environ.get("POGO_FLEET_PEERS_FILE", "").strip()
+    if not peers_file:
+        return {}
+    path = Path(config_paths.expand_user_path(peers_file))
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    raw_peers = payload.get("peers") if isinstance(payload, dict) else None
+    if not isinstance(raw_peers, dict):
+        return {}
+    default_token_file = payload.get("token_file") if isinstance(payload.get("token_file"), str) else ""
+    result: dict[str, dict[str, str]] = {}
+    for name, entry in raw_peers.items():
+        if not isinstance(name, str) or not isinstance(entry, dict):
+            continue
+        url = entry.get("url")
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            continue
+        token_file = entry.get("token_file")
+        result[name] = {
+            "url": url.rstrip("/"),
+            "token_file": token_file if isinstance(token_file, str) and token_file else default_token_file,
+        }
+    return result
+
+
+def _peer_bridge_for(name: str, config: dict) -> dict[str, str] | None:
+    peers = active_peer_bridges()
+    if name in peers:
+        return peers[name]
+    url = config.get("bridge_url")
+    if isinstance(url, str) and url.startswith(("http://", "https://")):
+        token_file = config.get("bridge_token_file")
+        if not isinstance(token_file, str) or not token_file:
+            token_file = os.environ.get("POGO_BRIDGE_CONFIG") or str(
+                config_paths.private_config_dir() / "fleet-bridge.json"
+            )
+        return {"url": url.rstrip("/"), "token_file": str(config_paths.expand_user_path(token_file))}
+    return None
+
+
 def machine_configs() -> dict[str, dict]:
     path = config_paths.default_config("pokemon-fleet.yaml")
     root = pokemon_fleet.load_yaml(path)
@@ -150,6 +232,18 @@ def machine_configs() -> dict[str, dict]:
             result[name] = config
     if not result:
         raise pokemon_fleet.FleetError("No machines are enabled")
+    mode = _transport_mode()
+    if mode == "local":
+        local = _local_machine(result)
+        return {local: result[local]}
+    if mode == "app":
+        local = _local_machine(result)
+        peers = active_peer_bridges()
+        return {
+            name: cfg
+            for name, cfg in result.items()
+            if name == local or name in peers or isinstance(cfg.get("bridge_url"), str)
+        }
     return result
 
 def local_machine(machines: dict[str, dict] | None = None) -> str:
@@ -206,14 +300,27 @@ def _machine_for_device(name: str, machines: dict[str, dict]) -> str:
         serial = name.split(":", 1)[1].strip()
         return discovery.machine_holding("android", serial) or _local_machine(machines)
     fleet = pokemon_fleet.load_fleet(config_paths.default_config("pokemon-fleet.yaml"))
-    if name not in fleet.devices:
+    spec = fleet.devices.get(name)
+    if spec is None:
+        spec = next(
+            (
+                candidate
+                for candidate in fleet.devices.values()
+                if candidate.platform == "android" and candidate.identifier == name
+            ),
+            None,
+        )
+    if spec is None:
+        if device_owners.discovery_enabled():
+            local = _local_machine(machines)
+            if discovery.snapshot(local, ("android",)).holds("android", name):
+                return local
         raise pokemon_fleet.FleetError(f"Unknown configured device: {name}")
-    spec = fleet.devices[name]
     configured = spec.config.get("machine")
     # The cable is the truth; `machine` is what to believe when no bus answered.
     attached = discovery.machine_for_spec(spec)
     if attached is not None:
-        _announce_route(name, attached, configured if isinstance(configured, str) else "")
+        _announce_route(spec.name, attached, configured if isinstance(configured, str) else "")
         return attached
     if configured in machines:
         return configured
@@ -260,11 +367,35 @@ def connect_timeout(name: str, config: dict) -> int:
     return timeout
 
 def remote_shell_command(name: str, config: dict, worker: Sequence[str]) -> list[str]:
-    """The SSH invocation that runs `python <worker>` inside a machine's checkout.
+    """The remote invocation that runs `python <worker>` inside a machine's checkout.
 
-    Shared by the fan-out and by the bus probe, so a host is reached exactly one
-    way: same quoting, same `path_prefix`, same private configuration directory.
+    Prefers an active PoGO Fleet peer app bridge when available, falling back to
+    SSH otherwise. Shared by the fan-out, bus probe, and cross-host device RPC.
     """
+    peer = _peer_bridge_for(name, config)
+    if peer is not None:
+        command = [
+            sys.executable,
+            "-u",
+            "-m",
+            "sources.bridge_client",
+            "--url",
+            peer["url"],
+            "--machine",
+            name,
+            "--timeout",
+            str(min(15, connect_timeout(name, config))),
+        ]
+        token_file = peer.get("token_file") or os.environ.get("POGO_BRIDGE_CONFIG", "")
+        if token_file:
+            command.extend(["--token-file", token_file])
+        command.append("--")
+        command.extend(str(part) for part in worker)
+        return command
+    if _transport_mode() == "app":
+        raise pokemon_fleet.FleetError(
+            f"PoGO Fleet app is not running on {name} (launch PoGO Fleet on that computer to include it)"
+        )
     ssh_host = config.get("ssh_host")
     project_dir = config.get("project_dir")
     if not isinstance(ssh_host, str) or not ssh_host or ssh_host.startswith("-"):
@@ -325,13 +456,50 @@ def label_line(machine: str, line: str) -> str:
     return text if text.startswith(f"[{machine}] ") else f"[{machine}] {text}"
 
 
-def _relay(machine: str, process: subprocess.Popen, out=None) -> None:
+# What ssh (or the wake ProxyCommand) prints when it never reached the host.
+_UNREACHABLE_MARKERS = (
+    "connection timed out", "timed out during banner exchange", "port 65535",
+    "no route to host", "host is down", "connection refused", "could not resolve hostname",
+    "network is unreachable", "operation timed out", "wake-m4", "kex_exchange_identification",
+    "connection closed by unknown",
+)
+
+
+def ssh_never_connected(code: int | None, lines: Sequence[str]) -> bool:
+    """True when an ssh worker failed because its computer is off or unreachable.
+
+    ssh exits 255 for its own failures.  If every line it printed is ssh's
+    connection complaint, the worker never started: the computer is switched
+    off or off the network, and there is nothing on it to wait for or protect.
+    """
+    if code != 255:
+        return False
+    text = [line.strip().lower() for line in lines if line.strip()]
+    return all(any(marker in line for marker in _UNREACHABLE_MARKERS) for line in text)
+
+
+# Computers found switched off during this run.  A computer that is off runs no
+# trades and holds no reservation or receipt that can change, so every
+# cross-host check skips it instead of blocking the computers that are on
+# (user, 13 Dec).  Recorded once; later checks do not wait on it again.
+OFFLINE_HOSTS: set[str] = set()
+
+
+def mark_offline(host: str) -> None:
+    if host not in OFFLINE_HOSTS:
+        OFFLINE_HOSTS.add(host)
+        print(f"[trade] {host} is off or unreachable; trading without it", flush=True)
+
+
+def _relay(machine: str, process: subprocess.Popen, out=None, seen: list[str] | None = None) -> None:
     """Echo a worker's output under its machine name until the worker ends."""
     stream = process.stdout
     if stream is None:
         return
     destination = sys.stdout if out is None else out
     for line in stream:
+        if seen is not None:
+            seen.append(line)
         destination.write(label_line(machine, line) + "\n")
         destination.flush()
 
@@ -341,6 +509,7 @@ def run_all_machines(script_name: str, arguments: Sequence[str]) -> int:
     apply_local_environment()
     processes: dict[str, subprocess.Popen] = {}
     relays: list[threading.Thread] = []
+    output: dict[str, list[str]] = {}
     # A remote worker is handed its machine name in the ssh command; the local
     # one used to be the only worker that did not know which computer it was,
     # so its output and the remote's were two unlabelled halves of one readout.
@@ -364,7 +533,7 @@ def run_all_machines(script_name: str, arguments: Sequence[str]) -> int:
             )
             relay = threading.Thread(
                 target=_relay,
-                args=(machine, processes[machine]),
+                args=(machine, processes[machine], None, output.setdefault(machine, [])),
                 name=f"relay-{machine}",
                 daemon=True,
             )
@@ -385,9 +554,45 @@ def run_all_machines(script_name: str, arguments: Sequence[str]) -> int:
                 process.wait(timeout=5)
         raise
     failed = {machine: code for machine, code in statuses.items() if code}
+    # A computer that is switched off has no phones to run; the others carry on.
+    for machine in list(failed):
+        if machine != local and ssh_never_connected(failed[machine], output.get(machine, [])):
+            print(f"[{machine}] computer is off or unreachable; skipped", flush=True)
+            del failed[machine]
     if failed:
         raise pokemon_fleet.FleetError("Host command failed: " + ", ".join(f"{name}={code}" for name, code in failed.items()))
     return 0
+
+def capture_all_machines(script_name: str, arguments: Sequence[str], *, only_local: bool = False,
+                         timeout: float = 120.0) -> tuple[dict[str, int], list[str]]:
+    """Run a worker on every computer and return its labelled lines instead of echoing them."""
+    commands = _commands_for_machines(script_name, arguments)
+    apply_local_environment()
+    local = _local_machine()
+    if only_local:
+        commands = {machine: command for machine, command in commands.items() if machine == local}
+    processes = {
+        machine: subprocess.Popen(
+            command, cwd=PROJECT_ROOT,
+            env={**os.environ, "POGO_MACHINE": machine} if machine == local else None,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        for machine, command in commands.items()
+    }
+    statuses: dict[str, int] = {}
+    lines: list[str] = []
+    deadline = time.monotonic() + timeout
+    for machine, process in processes.items():
+        try:
+            output, _ = process.communicate(timeout=max(1.0, deadline - time.monotonic()))
+            statuses[machine] = process.returncode
+        except subprocess.TimeoutExpired:
+            process.kill()
+            output, _ = process.communicate()
+            statuses[machine] = -9
+        lines.extend(label_line(machine, line) for line in (output or "").splitlines())
+    return statuses, lines
+
 
 def coordinator_only(arguments: Sequence[str]) -> bool:
     """True for commands that answer for the whole fleet without delegating."""

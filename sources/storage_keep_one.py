@@ -17,6 +17,14 @@ from . import clear_pokemon as clear, config_paths, gbl_home_recovery, starter, 
 from . import raid_math, trade_local, trade_saved_search as saved
 
 
+
+def _forget_applied_search(phone) -> None:
+    """Any typed search ends the trade picker's remembered search (collect_trades._still_applied)."""
+    try:
+        phone._applied_picker_term = None
+    except AttributeError:
+        pass
+
 def _journal(device):
     return config_paths.state_dir() / "storage-review" / "keep-one" / (quote(device, safe="") + ".jsonl")
 
@@ -127,6 +135,7 @@ async def _android_storage_header(phone):
 
 async def _android_grid(phone, term, dex, require_tiles):
     """Replace an already applied storage query, retaining native and grid proof."""
+    _forget_applied_search(phone)
     read_header = getattr(phone, "read_verified_storage_header", None) or partial(_android_storage_header,phone)
     adb = phone.target._adb
     replace_verified = getattr(phone, "replace_verified_storage_editor", None)

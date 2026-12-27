@@ -180,6 +180,52 @@ class PlatePointTests(unittest.TestCase):
         boxes = [gbl_vision.OCRBox("Tympole", 1.0, 10, 150, 80, 20)]
         self.assertIsNone(awarded.plate_point(boxes, 1.0))
 
+    def test_right_clipped_cp_without_digits_aims_right(self) -> None:
+        from sources import gbl_vision
+
+        boxes = [
+            gbl_vision.OCRBox("Munna", 0.5, 282, 361, 122, 34),
+            gbl_vision.OCRBox("CP", 1.0, 446, 372, 32, 20),
+        ]
+        self.assertEqual(awarded.plate_point(boxes, 1.5, frame_width=480), (570, 573))
+
+    def test_unclipped_bare_cp_in_middle_is_not_a_plate(self) -> None:
+        from sources import gbl_vision
+
+        boxes = [
+            gbl_vision.OCRBox("Munna", 1.0, 120, 361, 122, 34),
+            gbl_vision.OCRBox("CP", 1.0, 260, 372, 32, 20),
+        ]
+        self.assertIsNone(awarded.plate_point(boxes, 1.5, frame_width=480))
+
+
+class OpenEncounterRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_catch_on_open_encounter_retries_instead_of_ending_queue(self) -> None:
+        device = FakePhone()
+        args = awarded.parse_args(["--artifacts", tempfile.mkdtemp(), "--max-failures", "2"])
+        next_card = AsyncMock(side_effect=[None, None, None])
+        with patch.object(awarded, "next_award_card", next_card), \
+                patch.object(awarded, "close_item_sheet", AsyncMock(return_value=False)), \
+                patch.object(awarded, "encounter_open", AsyncMock(side_effect=[True, True, False])), \
+                patch.object(awarded, "catch_one", AsyncMock(side_effect=[False, True])) as catch_one, \
+                patch.object(awarded, "clear_catch_screens", AsyncMock()):
+            status = await awarded.run_device(device, args)
+        self.assertEqual(status, 0)
+        self.assertEqual(catch_one.await_count, 2)
+
+    async def test_repeated_failed_open_encounters_stop_with_error(self) -> None:
+        device = FakePhone()
+        args = awarded.parse_args(["--artifacts", tempfile.mkdtemp(), "--max-failures", "2"])
+        next_card = AsyncMock(side_effect=[None, None])
+        with patch.object(awarded, "next_award_card", next_card), \
+                patch.object(awarded, "close_item_sheet", AsyncMock(return_value=False)), \
+                patch.object(awarded, "encounter_open", AsyncMock(side_effect=[True, True])), \
+                patch.object(awarded, "catch_one", AsyncMock(side_effect=[False, False])) as catch_one, \
+                patch.object(awarded, "clear_catch_screens", AsyncMock()):
+            status = await awarded.run_device(device, args)
+        self.assertEqual(status, 1)
+        self.assertEqual(catch_one.await_count, 2)
+
 
 class ThrowReachTests(unittest.TestCase):
     """Every ball fell short of a Metang on 3 Nov 2026; misses lengthen the flick."""

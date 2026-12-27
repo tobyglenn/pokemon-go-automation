@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import unittest.mock
 
 from sources import gbl_day
@@ -48,6 +49,29 @@ class ParsePlayedTests(unittest.TestCase):
 
     def test_a_leg_that_says_nothing_played_nothing(self) -> None:
         self.assertEqual(gbl_day.parse_played(""), {})
+
+    def test_a_leg_the_watchdog_killed_still_counts_the_battles_it_played(self) -> None:
+        """A killed leg never printed its Finished line, and read as nothing.
+
+        The moto-g's leg on 21 Dec 2026 finished seven battles and was then
+        ended by the watchdog while the phone was off the USB bus.  Read as an
+        empty leg, two of those would have ended its day short of the
+        allowance.
+        """
+        output = (
+            "[moto-g] Battle 1/40 over (WIN)\n"
+            "[moto-g] Battle 2/40 over (result OCR unavailable)\n"
+            "[moto-g] Battle 3/40 over (WIN)\n"
+        )
+        self.assertEqual(gbl_day.parse_played(output), {"moto-g": 3})
+
+    def test_a_finished_leg_is_counted_by_its_own_line(self) -> None:
+        output = (
+            "[moto-g] Battle 1/40 over (WIN)\n"
+            "[moto-g] Battle 2/40 over (WIN)\n"
+            "[moto-g] Finished: 5 battle(s) (3 of them interrupted)\n"
+        )
+        self.assertEqual(gbl_day.parse_played(output), {"moto-g": 2})
 
     def test_daily_cap_reached_is_detected(self) -> None:
         output = "[ios-one] Daily battle cap reached; stopping after 28 battle(s)\n[ios-one] Finished: 28 battle(s)"
@@ -93,6 +117,24 @@ class SupervisedLegTests(unittest.TestCase):
 
 
 class DayLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_go_plus_checkpoint_preserves_battles_and_does_not_count_as_a_stall(self):
+        progress = gbl_day.DeviceProgress("test-phone", allotment=5, stalls=1)
+        run = mock.AsyncMock(side_effect=[
+            gbl_day.LegResult(reconnect_due=True),
+            gbl_day.LegResult(played={"test-phone": 2}, reconnect_due=True),
+            gbl_day.LegResult(played={"test-phone": 3}),
+        ])
+        recover = mock.AsyncMock()
+
+        await gbl_day.play_device_day(progress, run, recover=recover)
+
+        self.assertEqual(run.await_args_list, [
+            mock.call("test-phone", 5), mock.call("test-phone", 5), mock.call("test-phone", 3),
+        ])
+        self.assertEqual(progress.played, 5)
+        self.assertEqual(progress.stalls, 0)
+        recover.assert_not_awaited()
+
     @staticmethod
     def _runner(counts: list[int], asked: list[int] | None = None):
         """A leg runner that plays a scripted number of battles each time."""
@@ -135,11 +177,11 @@ class DayLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(progress.stopped, "daily battle cap reached")
         self.assertTrue(progress.done)
 
-    async def test_the_phone_is_left_alone_after_two_empty_legs(self) -> None:
+    async def test_the_phone_is_left_alone_after_three_empty_legs(self) -> None:
         progress = gbl_day.DeviceProgress(name="android-two", allotment=25)
-        await gbl_day.play_device_day(progress, self._runner([4, 0, 0, 21]))
+        await gbl_day.play_device_day(progress, self._runner([4, 0, 0, 0, 21]))
         self.assertEqual(progress.played, 4)
-        self.assertEqual(progress.legs, 3)
+        self.assertEqual(progress.legs, 4)
         self.assertIn("played nothing", progress.stopped)
 
     async def test_daily_cap_reached_completes_the_day(self) -> None:
@@ -156,6 +198,27 @@ class DayLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(progress.legs, 1)
         self.assertTrue(progress.done)
         self.assertEqual(progress.stopped, "daily battle cap reached")
+
+    async def test_an_abandoned_reward_stops_the_phone_without_marking_the_cap(self) -> None:
+        legs: list[int] = []
+
+        async def run(device: str, count: int) -> gbl_day.LegResult:
+            legs.append(count)
+            output = ("[moto] Reward catch abandoned: the set reward would not stay in the ball "
+                      "after 3 tries; catch it by hand to keep battling (stopping after 10 battle(s))\n"
+                      "[moto] Finished: 10 battle(s)")
+            return gbl_day.LegResult(played={device: 10}, reward_abandoned=gbl_day.parse_reward_abandoned(output))
+
+        progress = gbl_day.DeviceProgress(name="android-two")
+        with mock.patch.object(gbl_day, "mark_cap_reached", side_effect=AssertionError):
+            await gbl_day.play_device_day(progress, run)
+        self.assertEqual(legs, [gbl_day.BATTLES_PER_LEG])
+        self.assertEqual(progress.played, 10)
+        self.assertIn("catch it by hand", progress.stopped)
+        self.assertFalse(progress.cap_reached)
+        # The start-of-day script reads this to leave the phone awake.
+        self.assertTrue(gbl_day.reward_marker("android-two").exists())
+        gbl_day.reward_marker("android-two").unlink()
 
     async def test_one_good_leg_clears_an_earlier_stall(self) -> None:
         progress = gbl_day.DeviceProgress(name="android-two", allotment=10)
@@ -335,6 +398,39 @@ class DisconnectedPhoneTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(progress.played, 5)
         self.assertEqual(progress.legs, 1)
+        self.assertEqual(progress.stopped, "phone disconnected")
+
+    async def test_a_phone_that_comes_back_plays_on(self) -> None:
+        # The OnePlus and Moto G lost their day to a short USB drop (21 Dec 2026).
+        plugged = {"now": True}
+        legs = iter([5, 0, 20])
+
+        async def run(device: str, count: int) -> gbl_day.LegResult:
+            played = next(legs)
+            plugged["now"] = played != 0
+            return gbl_day.LegResult(played={device: played}, status=int(not played))
+
+        async def back(name: str) -> bool:
+            plugged["now"] = True
+            return True
+
+        progress = gbl_day.DeviceProgress(name="tall_device", allotment=25)
+        await gbl_day.play_device_day(
+            progress, run, still_connected=lambda name: plugged["now"],
+            wait_for_reconnect=back)
+        self.assertEqual((progress.played, progress.legs, progress.stalls), (25, 3, 0))
+        self.assertEqual(progress.stopped, "allotment played")
+
+    async def test_a_phone_that_never_comes_back_ends_its_day(self) -> None:
+        async def run(device: str, count: int) -> gbl_day.LegResult:
+            raise AssertionError("no leg without a phone")
+
+        async def gone(name: str) -> bool:
+            return False
+
+        progress = gbl_day.DeviceProgress(name="tall_device", allotment=25)
+        await gbl_day.play_device_day(
+            progress, run, still_connected=lambda name: False, wait_for_reconnect=gone)
         self.assertEqual(progress.stopped, "phone disconnected")
 
     async def test_the_default_asks_the_hardware_nothing(self) -> None:

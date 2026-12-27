@@ -120,6 +120,14 @@ DANGER_DIALOG_WORDS: tuple[str, ...] = (
 )
 
 
+
+def _forget_applied_search(phone) -> None:
+    """Any typed search ends the trade picker's remembered search (collect_trades._still_applied)."""
+    try:
+        phone._applied_picker_term = None
+    except AttributeError:
+        pass
+
 class ClearSafetyError(starter.StepFailed):
     """Raised when a screen check fails closed rather than risking an unsafe tap."""
 
@@ -629,19 +637,45 @@ def _compact_search(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", text.casefold())
     ascii_text = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     folded = ascii_text.replace("|", "l").replace("—", "-").replace("–", "-")
+    # Vision reads a search-bar comma as a low quote (U+201A) or a full-width
+    # comma, and a 0 before a star as the letter O: "O*‚1*‚2*&traded" on the
+    # Samsung (17 Dec 2026) was the query exactly, and failed the check.
+    folded = folded.replace("\u201a", ",").replace("\uff0c", ",")
+    folded = re.sub(r"o(?=\*)", "0", folded)
     return re.sub(r"[^0-9a-z,&!-]", "", folded)
 
 
 def result_count(boxes: Sequence[OCRBox], height: int) -> int | None:
-    for box in sorted(boxes, key=lambda b: b.y):
-        if box.y > height * 0.22:
-            break
-        if "location" in box.text.casefold() and "detect" in box.text.casefold():
-            continue
+    top_boxes = [
+        box for box in sorted(boxes, key=lambda b: b.y)
+        if box.y <= height * 0.22
+        and not ("location" in box.text.casefold() and "detect" in box.text.casefold())
+    ]
+    for box in top_boxes:
         match = re.search(r"\((\d{1,5})\)", box.text)
         if match:
             return int(match.group(1))
+    # macOS Vision on some hosts can distort the closing parenthesis under the
+    # POKÉMON header (e.g. `Q (482)` -> `9(482łą`). Accept only a standalone
+    # short counter token in the header band without `/` or `:`.
+    for box in top_boxes:
+        text = box.text.strip()
+        # The M4 has drawn it as `Q (663źŘșŘŚę` (Samsung, 17 Dec 2026): any
+        # run of non-digit junk after the number, still no `/` or `:`.
+        if not (height * 0.04 <= box.y <= height * 0.14) or len(text) > 20 or "/" in text or ":" in text:
+            continue
+        match = re.fullmatch(r"[q9ao@•·\s]*\(\s*(\d{1,5})(?:\)|[^\d/:%]{1,10})", text, re.I)
+        if match:
+            return int(match.group(1))
     return None
+
+
+def dialog_text(boxes: Sequence[OCRBox]) -> str:
+    """The words of a YES/NO dialog, without its buttons, for comparing two reads."""
+    # Joined without spaces: OCR splits the same prompt into different lines
+    # from one read to the next ("...transfer Phanpy" / "to the professor?").
+    return "".join(_compact_search(b.text) for b in sorted(boxes, key=lambda b: (b.y, b.x))
+                    if _compact_search(b.text) not in {"yes", "no", ""} and ":" not in b.text)
 
 
 def search_field_matches_query(
@@ -661,13 +695,25 @@ def search_field_matches_query(
         if not seen:
             continue
         candidates = {seen, seen.lstrip(",")}
+        if re.fullmatch(r"\d{1,4}&shiny", wanted):
+            # Vision sometimes draws the OCR result for a 3 as Cyrillic З.
+            # Accept the correction only inside this exact, positive Dex query.
+            digits = re.sub(r"(?<=\d)[Зз](?=\d)", "3", box.text)
+            if _compact_search(digits) == wanted:
+                return True
         # Vision OCR sometimes misreads `&!` as `&.` / `&:` / `&;` on narrow search bars.
-        punct_fixed = _compact_search(re.sub(r"&[.:;](?=[a-z0-9])", "&!", box.text))
+        punct_fixed = _compact_search(re.sub(r"&[.:;](?=[a-z0-9#])", "&!", box.text))
         if punct_fixed:
             candidates.add(punct_fixed)
             candidates.add(punct_fixed.lstrip(","))
         if seen[:1] in set("q9aog@"):
             candidates.add(seen[1:])
+        if wanted.startswith("!"):
+            # Narrow search bars frequently OCR a leading `!` as `1`, `l`, or `i`
+            # (e.g. `!98plus&!dontrade` -> `198plus&!dontrade`).
+            for cand in list(candidates):
+                if len(cand) >= 14 and cand[:1] in {"1", "l", "i"} and ("!" in cand or "&" in cand):
+                    candidates.add("!" + cand[1:])
         for cand in candidates:
             if cand == wanted:
                 return True
@@ -811,12 +857,24 @@ def sample_visible_species(image: Image.Image, boxes: Sequence[OCRBox], limit: i
 
 
 def _active_filter_box(image: Image.Image, boxes: Sequence[OCRBox]) -> OCRBox | None:
-    """Return the active filter pill text box (never the `N / Max` storage capacity header)."""
+    """Return the active filter pill text box (never the `N / Max` header or row-1 CP)."""
+    evo = next(
+        (b for b in boxes if "show evolutionary line" in trade_local.norm(b.text)),
+        None,
+    )
+    if evo is None and any(
+        image.height * 0.12 <= b.center_y < image.height * 0.23
+        and re.fullmatch(r"(?:[q9ao@•·]\s*)?search", trade_local.norm(b.text))
+        for b in boxes
+    ):
+        return None
+    ceiling = evo.y if evo is not None else image.height * 0.23
     return next(
         (
             b for b in boxes
-            if image.height * 0.12 <= b.center_y < image.height * 0.23
+            if image.height * 0.12 <= b.center_y < ceiling
             and "/" not in b.text
+            and not re.fullmatch(r"cp\s*\d+[,.;:!\s]*", b.text.strip(), re.I)
             and (
                 any(ch in b.text for ch in "!&,")
                 or re.fullmatch(r"\d[\d,\-]*[,\-][\d,\-]+", _compact_search(b.text))
@@ -976,9 +1034,26 @@ def _extract_android_edit_text(dump_xml: str) -> str | None:
     return None
 
 
+# Android serves one UiAutomation client at a time. A `monkey --port` channel
+# that a GBL leg left behind holds it, and every later dump dies "Killed"
+# ("UiAutomationService ... already registered"): ph-1 read 0 chars from a
+# search box that showed the full query and refused all 36 receiver slots
+# (26 Nov). The caller holds this phone's lock, so any monkey is a leftover.
+MONKEY_PROCESS = "com.android.commands.monkey"
+
+
 async def _android_edit_text(phone: starter.Phone) -> str | None:
-    proc = await asyncio.to_thread(phone.target._adb, "exec-out", "uiautomator", "dump", "/dev/tty")
-    return _extract_android_edit_text(getattr(proc, "stdout", "") or "")
+    for attempt in range(2):
+        proc = await asyncio.to_thread(phone.target._adb, "exec-out", "uiautomator", "dump", "/dev/tty")
+        out = getattr(proc, "stdout", "") or ""
+        if "<hierarchy" in out or attempt:
+            return _extract_android_edit_text(out)
+        if not isinstance(out, str) or "Killed" not in out + str(getattr(proc, "stderr", "") or ""):
+            return _extract_android_edit_text(out)
+        phone.say("uiautomator was blocked (a leftover monkey holds UiAutomation); stopping it")
+        await asyncio.to_thread(phone.target._adb, "shell", f"pkill -f {MONKEY_PROCESS}")
+        await asyncio.sleep(1.0)
+    return None
 
 
 def _post_wda_keys(wda_port: int, text: str, frequency: int = IOS_WDA_KEYS_FREQUENCY) -> None:
@@ -1042,7 +1117,7 @@ async def _ios_tap_done(phone: starter.Phone) -> None:
             for btn in await asyncio.to_thread(driver.find_elements, AppiumBy.ACCESSIBILITY_ID, "Done"):
                 if await asyncio.to_thread(btn.is_displayed):
                     await asyncio.to_thread(btn.click)
-                    await asyncio.sleep(2.0)
+                    await asyncio.sleep(0.6)
                     return
         except Exception:
             pass
@@ -1056,7 +1131,7 @@ async def _ios_tap_done(phone: starter.Phone) -> None:
             return
         raise ClearSafetyError(f"{phone.name}: the search keyboard's Done or Return button was not visible")
     await phone.tap(check, image)
-    await asyncio.sleep(1)
+    await asyncio.sleep(0.6)
 
 
 async def _clear_storage_pill_if_active(phone: starter.Phone, image: Image.Image, boxes: Sequence[OCRBox]) -> tuple[Image.Image, list[OCRBox]]:
@@ -1069,6 +1144,7 @@ async def _clear_storage_pill_if_active(phone: starter.Phone, image: Image.Image
 
 
 async def _enter_query_android(phone: starter.Phone, query: ClearQuery | str, image: Image.Image, boxes: Sequence[OCRBox], *, require_exact: bool = False) -> None:
+    _forget_applied_search(phone)
     term = query.term if isinstance(query, ClearQuery) else str(query)
     image, boxes = await _clear_storage_pill_if_active(phone, image, boxes)
     field = _storage_search_field(image, boxes)
@@ -1120,6 +1196,7 @@ async def _enter_query_android(phone: starter.Phone, query: ClearQuery | str, im
 
 
 async def _enter_query_ios(phone: starter.Phone, query: ClearQuery | str, image: Image.Image, boxes: Sequence[OCRBox], *, require_exact: bool = False) -> None:
+    _forget_applied_search(phone)
     term = query.term if isinstance(query, ClearQuery) else str(query)
     image, boxes = await _clear_storage_pill_if_active(phone, image, boxes)
     field = _storage_search_field(image, boxes)
@@ -1160,7 +1237,8 @@ def _manual_grid_count(image, boxes, term=None):
         return None
     if _active_filter_box(image, boxes) is None and not (
         term and any(.12 * image.height <= b.center_y <= .23 * image.height
-                     and b.text.strip().casefold() == term.strip().casefold() for b in boxes)
+                     # The magnifier reads as a leading "Q" on a short search.
+                     and re.sub(r"^(?:q|•)\s+", "", b.text.strip().casefold()) == term.strip().casefold() for b in boxes)
     ):
         return None
     if any(starter.find_box(boxes, title, exact=True) for title in
@@ -1368,17 +1446,29 @@ async def run_device(
 
                 yes_btn = starter.find_box(boxes, "yes", exact=True)
                 assert yes_btn is not None
-                await phone.tap_box(yes_btn, image)
-                ok, image, boxes = await phone.settle(
-                    lambda i, b: starter.storage_open(b)
-                    or (starter.find_box(b, "yes", exact=True) is not None
-                        and starter.find_box(b, "no", exact=True) is not None),
-                    timeout=10.0,
-                )
-                if not ok:
-                    raise ClearSafetyError(
-                        f"{phone.name}: unexpected screen after YES (saved {phone.save(image, 'after-yes')})"
+                first_prompt = dialog_text(boxes)
+                for yes_try in range(2):
+                    await phone.tap_box(yes_btn, image)
+                    ok, image, boxes = await phone.settle(
+                        lambda i, b: starter.storage_open(b)
+                        or (starter.find_box(b, "yes", exact=True) is not None
+                            and starter.find_box(b, "no", exact=True) is not None),
+                        timeout=10.0,
                     )
+                    if not ok:
+                        raise ClearSafetyError(
+                            f"{phone.name}: unexpected screen after YES (saved {phone.save(image, 'after-yes')})"
+                        )
+                    # A slow phone can drop the YES tap and leave the very same
+                    # plain prompt up (Samsung, Mareanie, 17 Dec 2026). That
+                    # one is pressed again, once; any other dialog is a warning.
+                    if (yes_try == 0 and not starter.storage_open(boxes)
+                            and dialog_text(boxes) == first_prompt
+                            and dialog_safety_block(boxes) is None):
+                        phone.say(f"slot {skip_index + 1}: the same transfer prompt is still up; pressing YES again")
+                        yes_btn = starter.find_box(boxes, "yes", exact=True)
+                        continue
+                    break
                 if not starter.storage_open(boxes):
                     no_btn = starter.find_box(boxes, "no", exact=True)
                     shot = phone.save(image, "second-dialog")

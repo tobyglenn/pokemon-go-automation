@@ -43,7 +43,7 @@ Transfers are destructive and trades change account inventory. Refactoring autho
 
 Install the same version and private account-alias mapping on every configured computer. Before a confirmation input, the worker must reserve both accounts on all peers. An unreachable peer or an unresolved reservation prevents another confirmation.
 
-If a confirmation stops before its outcome is verified, stop trade workflows on all computers, review both game screens, and compare the matching transaction ID under each computer’s private `trade/pending-confirmations` directory with its trade history. Keep the markers until the exchange and its ledger entry have been reconciled. Once verified, archive the marker files for that transaction together across all hosts, including files for alternate handset aliases.
+A phone that reads a cancelled trade after CONFIRM does not stop the pair when its partner shows a receipt whose CP lies inside the range that partner was offered: a trade completes on both accounts or neither, so the exchange is recorded. A pair that does stop for reconciliation is noted as a trade failure on both phones, so the closing review leaves an iPhone on for the rerun. If a confirmation stops before its outcome is verified, stop trade workflows on all computers, review both game screens, and compare the matching transaction ID under each computer’s private `trade/pending-confirmations` directory with its trade history. Keep the markers until the exchange and its ledger entry have been reconciled. Once verified, archive the marker files for that transaction together across all hosts, including files for alternate handset aliases.
 
 ## Private validation record
 

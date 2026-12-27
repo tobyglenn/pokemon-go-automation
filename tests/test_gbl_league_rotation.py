@@ -388,6 +388,24 @@ class UpcomingPreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(label, "Great League")
         self.assertLess(point[1], int(1600 * 0.60))
 
+    async def test_android_presses_a_league_card_below_its_name(self) -> None:
+        # 2 Dec, razr ultra 2025: the two-line "Mega Edition" names put the
+        # first line by the card's top edge, where the game ignored every press
+        # (0 battles); 0.03h lower opened the party screen.
+        image = Image.new("RGB", (720, 1600), (60, 90, 50))
+        boxes = self.chooser(image.height)
+        with (
+            patch.object(gbl.gbl_vision, "recognize", return_value=boxes),
+            patch.object(gbl, "frame_image", lambda _frame: image),
+            patch.object(gbl, "read_screen_state", lambda _frame: ("league", [360, 1100])),
+        ):
+            state, point, label, _boxes = await gbl.smart_screen_state(
+                as_frame(frame(720, 1600)), profile("Great League"))
+        name = next(b for b in boxes if b.text == "Great League")
+        self.assertEqual(state, "league")
+        self.assertEqual(label, "Great League")
+        self.assertEqual(point[1] - name.center_y, int(1600 * gbl.LEAGUE_CARD_TAP_DROP))
+
     async def test_android_settle_read_is_probed_when_shapes_miss_the_cards(self) -> None:
         # 30 Sep: the shape detector found no card on the chooser and called it
         # a battlefield, so an unprobed re-read never agreed with the probed

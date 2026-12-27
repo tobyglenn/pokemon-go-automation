@@ -24,9 +24,10 @@ PSEUDO_DEX = "147-149,246-248,371-376,443-445,633-635,704-706,782-784,885-887,99
 
 
 class DayCounts(dict):
-    def __init__(self, counts, capped_pairs):
+    def __init__(self, counts, capped_pairs, traded_pairs=()):
         super().__init__(counts)
         self.capped_pairs = capped_pairs
+        self.traded_pairs = set(traded_pairs)
 
 
 def history_records(machines, day, *, since=None):
@@ -42,13 +43,29 @@ def history_records(machines, day, *, since=None):
         f"print('\\n'.join(p.read_text() for p in files if {first!r} <= p.name <= {last!r}))"
     )
     for machine, cfg in machines.items():
-        if machine == local:
+        if machine == local or machine in fleet_entrypoint.OFFLINE_HOSTS:
             continue
         cmd = fleet_entrypoint.remote_shell_command(machine, cfg, ["-c", script])
+        # Room for a sleeping computer to wake (ssh connect timeout plus a margin).
+        limit = fleet_entrypoint.connect_timeout(machine, cfg) + 30
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=35, check=True)
-        except (OSError, subprocess.SubprocessError) as exc:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=limit, check=False)
+        except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            if not stdout.strip() and fleet_entrypoint.ssh_never_connected(255, stderr.splitlines()):
+                # Switched off: it traded nothing today that can still change.
+                fleet_entrypoint.mark_offline(machine)
+                continue
             raise pokemon_fleet.FleetError(f"could not read trade history on {machine}: {exc}") from exc
+        except OSError as exc:
+            raise pokemon_fleet.FleetError(f"could not read trade history on {machine}: {exc}") from exc
+        if fleet_entrypoint.ssh_never_connected(result.returncode, result.stderr.splitlines()):
+            fleet_entrypoint.mark_offline(machine)
+            continue
+        if result.returncode:
+            raise pokemon_fleet.FleetError(
+                f"could not read trade history on {machine}: {result.stderr.strip() or result.returncode}")
         histories.append(result.stdout)
     unique = {}
     aliases = trading_accounts.aliases()
@@ -79,13 +96,17 @@ def day_counts(names, machines, day):
     counts = Counter()
     capped = set()
     capped_pairs = set()
+    traded_pairs = set()
     for event in history_records(machines, day):
-        counts.update({account(n) for n in event["pair"]})
+        pair = sorted({account(n) for n in event["pair"]})
+        counts.update(pair)
+        if len(pair) == 2:
+            traded_pairs.add((pair[0], pair[1]))
         capped.update(account(n) for n in event.get("capped_devices", ()))
         if event.get("capped_pair"):
             capped_pairs.add(tuple(sorted(account(n) for n in event["capped_pair"])))
     return DayCounts({n: max(counts[account(n)], collect.trade_plan.DAILY_TRADES if account(n) in capped else 0)
-                      for n in names}, capped_pairs)
+                      for n in names}, capped_pairs, traded_pairs)
 
 
 @dataclass
@@ -201,12 +222,15 @@ class Offers:
     labels: list[str] = field(default_factory=list)
     held: dict[str, int] = field(default_factory=dict)
     ready_term: str | None = None
+    cold_deferred: set[str] = field(default_factory=set)
+    try_next_exact_in_picker: bool = False
+    _next_picker_term: str | None = field(default=None, init=False)
 
     def __post_init__(self):
         # Splitting a query for one phone must never modify another phone's pool.
         self.targets = list(self.targets)
 
-    async def narrow(self, phone):
+    async def narrow(self, phone, *, allow_scroll: bool = False):
         """Split a broad reserve filter; nickname OCR is only a search-order hint."""
         current = self.current
         labels = []
@@ -227,10 +251,34 @@ class Offers:
         if not candidates:
             raise starter.StepFailed(f"{phone.name}: no dex catalog for keep-last search {current.name}")
         frequency = Counter(clear_pokemon.normalize_species_token(label) for label in labels)
-        # A species visible just once on this page can have duplicates below it.
-        # Test observed species before bisecting unseen dex groups.
-        hints = sorted((n for n in candidates if frequency[self.catalog.get(n)]),
-                       key=lambda n: (-frequency[self.catalog[n]], n))
+        scanned_more = False
+        if (allow_scroll and count > len(labels)
+                and not any(frequency[self.catalog.get(n)] > self.keep for n in candidates)):
+            valid = {self.catalog[n] for n in candidates if self.catalog.get(n)}
+            scrolled, scanned_more = await collect.scroll_inspect_species(
+                phone, count, self.keep, valid_species=valid or None)
+            if scrolled:
+                labels = scrolled
+                frequency = Counter(clear_pokemon.normalize_species_token(label) for label in labels)
+        hot = sorted((n for n in candidates if frequency[self.catalog.get(n)] > self.keep),
+                     key=lambda n: (-frequency[self.catalog[n]], n))
+        if (allow_scroll and not hot and scanned_more
+                and current.term not in self.cold_deferred
+                and self.index + 1 < len(self.targets)):
+            # Defer a cold living-dex chunk behind later chunks so abundant species
+            # are found in seconds; it still runs exact verification if needed later.
+            self.cold_deferred.add(current.term)
+            deferred = self.targets.pop(self.index)
+            self.targets.append(deferred)
+            self.skip = 0
+            self.ready_term = None
+            print(f"[collect] {phone.name}: {current.name} ({count} total) showed no species > keep {self.keep} "
+                  f"across {len(labels)} scanned tile(s); checking next tier first", flush=True)
+            return
+        # Test observed species (> keep first, then remaining visible hints) before
+        # bisecting unseen dex groups.
+        hints = hot if hot else sorted((n for n in candidates if frequency[self.catalog.get(n)]),
+                                       key=lambda n: (-frequency[self.catalog[n]], n))
         groups = [{n} for n in hints]
         other = sorted(candidates.difference(hints))
         if not groups and len(other) > 1:
@@ -257,6 +305,7 @@ class Offers:
         self.index += 1
         self.skip = 0
         self.ready_term = None
+        self._next_picker_term = None
 
     async def prepare(self, phone):
         """Find an eligible single-dex offer and save it before opening the trade."""
@@ -264,17 +313,29 @@ class Offers:
             raise EmptyOffers(f"{phone.name}: exhausted eligible offers")
         if self.ready_term == self.current.term:
             return
+        if self._next_picker_term == self.current.term and not phone.ios:
+            return
         await starter.open_storage(phone)
         await phone.still()
+        last_frame = None
         while self.available:
             try:
                 if not self.current.query.isdecimal():
-                    await self.narrow(phone)
+                    await self.narrow(phone, allow_scroll=True)
+                    cached = getattr(phone, "_last_grid_frame", None)
+                    last_frame = (cached[0], cached[1]) if cached is not None and cached[0] is not None else None
+                    if last_frame is None and hasattr(phone, "swipe"):
+                        await starter.open_storage(phone)
+                        await phone.still()
                     continue
-                image, boxes = await phone.read()
+                if last_frame is not None and clear_pokemon._active_filter_box(*last_frame) is not None:
+                    image, boxes = last_frame
+                else:
+                    image, boxes = await phone.read()
                 info = {}
                 await collect.prepare_saved_query(phone, self.current.term, image, boxes,
                                                   observed=info, min_count=self.keep + 1)
+                last_frame = info.get("frame")
                 count = info.get("count")
                 if count is None:
                     raise starter.StepFailed(f"{phone.name}: no verified storage count for dex {self.current.query}")
@@ -284,10 +345,12 @@ class Offers:
                     return
                 if count:
                     self.held[self.current.query] = count
+                print(f"[collect] {phone.name}: dex {self.current.query} has {count} <= keep {self.keep}; checking next", flush=True)
                 self.advance()
             except trade_local.TradeOver as exc:
                 if "limit" in str(exc).lower():
                     raise
+                last_frame = None
                 self.advance()
         raise EmptyOffers(f"{phone.name}: exhausted eligible offers")
 
@@ -295,6 +358,8 @@ class Offers:
         self.labels.clear()
         self.count = 0
         while self.available:
+            inline = self._next_picker_term == self.current.term and not phone.ios
+            self._next_picker_term = None  # a failed attempt falls back to storage
             try:
                 if not self.current.query.isdecimal():
                     await self.narrow(phone)
@@ -303,9 +368,11 @@ class Offers:
                     phone, self.current.term, self.current.name, skip_index=self.skip,
                     keep_copies=self.keep, picked_species=self.labels,
                 )
+                if inline:
+                    self.ready_term = self.current.term
                 return
             except trade_local.TradeOver as exc:
-                prepared = self.ready_term is not None
+                prepared = self.ready_term is not None or inline
                 if "limit" in str(exc).lower():
                     raise
                 if isinstance(exc, collect.ReserveHeld):
@@ -318,7 +385,16 @@ class Offers:
 
     def used(self):
         if self.count <= self.keep + 1:
+            previous = self.current
             self.advance()
+            # A verified single-dex picker count also enforces the reserve on
+            # the next species. Avoid leaving the partner profile for storage
+            # and searching for that same partner again between exact offers.
+            if self.try_next_exact_in_picker and self.available:
+                target = self.current
+                if (target.name == previous.name and target.query.isdecimal()
+                        and target.term.endswith("&" + target.query)):
+                    self._next_picker_term = target.term
 
 
 class PreparedOffers(Offers):

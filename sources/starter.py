@@ -1,7 +1,9 @@
-"""Start the day on every attached phone: buddy, a battle, Mega Evolutions, gifts, GBL.
+"""Start the day on every attached phone: Go Plus, buddy, a battle, Mega Evolutions, gifts, GBL.
 
 Each phone runs these steps in order, side by side with the other phones:
 
+0. goplus -- reconnect the Pokemon GO Plus (sources/goplus_android.py,
+             sources/goplus_ios.py); check again every hour during the routine.
 1. buddy  -- open the buddy, feed it up to 3 berries (Razz, then Nanab,
              then Pinap; one Golden Razz only when none of those is left
              and more than 25 are), take a snapshot and
@@ -39,6 +41,7 @@ from contextlib import ExitStack
 import math
 import os
 import re
+import unicodedata
 import sys
 import time
 from dataclasses import dataclass, field, replace
@@ -49,13 +52,17 @@ from typing import Awaitable, Callable, Iterable, Sequence
 from PIL import Image
 
 from . import starter_ios_session
-from . import config_paths, gbl_home_recovery as home, gbl_vision, gift_android, pokemon_fleet, screen_router
+from . import config_paths, excellent_throw_ios, gbl_home_recovery as home, gbl_vision, gift_android, goplus_schedule, pokemon_fleet, screen_router
 
 ROOT = Path(__file__).resolve().parent.parent
 # The buddy is fed before anything else; the battle right after it earns the
 # buddy's "Battle together" heart (user's order, 5 Nov).
 # The special trade comes after the buddy steps, before mega (user, 7 Nov).
-STEPS = ("buddy", "battle", "special", "mega", "bag", "gifts", "trade", "gbl", "buddy-again", "goplus")
+# The Go Plus is reconnected first, whenever a session starts (user, 26 Nov).
+# The report a GBL leg leaves when it stopped on a reward only a hand can catch.
+REWARD_WAITING_STEP = "gbl reward"
+
+STEPS = ("goplus", "buddy", "battle", "special", "mega", "gym", "bag", "research", "gifts", "trade", "gbl", "buddy-again")
 # Steps two phones on one computer take together; every phone there waits
 # for the others to reach them.
 PAIR_STEPS = ("special", "trade")
@@ -63,6 +70,8 @@ OCRBox = gbl_vision.OCRBox
 
 POLL_GAP = 1.0
 SETTLE_TIMEOUT = 12.0
+LOADING_GRACE_SECONDS = 60.0     # wait this long on a loading screen before a restart
+LOADING_RESTART_GRACE_SECONDS = 180.0  # a cold start takes longer to draw the map
 
 
 # --- Colours and shapes, measured on the sample-android-b (1080x2412) and sample-receiver ---------
@@ -132,6 +141,7 @@ INFO_MODAL_WORDS = (
     "stamp card",
 )
 LEAGUE_DOOR = (0.104, 0.094)  # the league chooser's exit door (sample-android-a 720x1600)
+TRADE_PICKER_CANCEL_WAIT = 45.0  # the game can hold the trade picker this long after its X
 GOLDEN_RAZZ = "golden razz"   # its tile wraps: "GOLDEN RAZZ" / "BERRY"
 GOLDEN_KEEP = 25     # Golden Razz feeds the buddy only above this many (user, 5 Nov)
 # A treat heart needs the hunger meter run down first: feeding sooner than
@@ -144,7 +154,12 @@ FEED_BERRIES = ("razz berry", "nanab berry", "pinap berry")
 GIFT_BAG_ROUNDS = 6   # bag clears between gift runs before giving up
 PET_ROUNDS = 6
 PET_STROKES = 6
-PET_STROKE_SECONDS = 0.8
+# Petting has to be a stroke, not a flick: a fast swipe across the buddy is
+# read as a scroll of the play screen and the Play together heart never fills.
+# The OnePlus' Snorlax earned its heart only at 3s per stroke (21 Dec 2026).
+PET_STROKE_SECONDS = 3.0
+PET_RUB_SECONDS = 13   # Android: one unbroken rub
+PET_RUBS = 2
 MEGA_LIMIT = 60
 
 MEGA_TIMER = re.compile(r"\b\d{1,2}:\d{2}\s*left\b")
@@ -357,9 +372,12 @@ def buddy_present(image: Image.Image) -> list[int] | None:
 
 
 def keyboard_up(boxes: Sequence[OCRBox]) -> bool:
-    """An on-screen keyboard: its single-letter keys read as one-letter boxes."""
+    """An on-screen keyboard: single-letter keys or merged QWERTY/Gboard rows."""
     letters = {gbl_vision.normalize(box.text) for box in boxes if len(box.text.strip()) == 1}
-    return len(letters & set("qwertyuiopasdfghjkl")) >= 8
+    if len(letters & set("qwertyuiopasdfghjkl")) >= 8:
+        return True
+    rows = {re.sub(r"\s+", "", gbl_vision.normalize(box.text)) for box in boxes}
+    return ("asdfghjkl" in rows and ("zxcvbnm" in rows or any("?123" in box.text for box in boxes)))
 
 
 def text_of(boxes: Iterable[OCRBox]) -> str:
@@ -495,6 +513,15 @@ def next_tile(tiles: Sequence[tuple[str, list[int]]], done: dict[str, int]) -> t
         if shown[name] > done.get(name, 0):
             return name, point
     return None
+
+
+def battle_page(image: Image.Image, boxes: Sequence[OCRBox]) -> bool:
+    """The menu's Battle page, known by its BATTLE | PARTY tabs, even while it fades.
+
+    Its reward list names Stardust, so it also reads as a Pokemon's page."""
+    top = [b for b in boxes if b.center_y < image.height * 0.12]
+    return any(gbl_vision.normalize(b.text).endswith("battle") for b in top) and \
+        find_box(top, "party", exact=True) is not None
 
 
 def detail_page(boxes: Sequence[OCRBox]) -> bool:
@@ -714,6 +741,15 @@ class StepFailed(RuntimeError):
     """A step could not reach the screen it needed; the phone's later steps still run."""
 
 
+class LocationUnavailable(StepFailed):
+    """The game is visibly blocking navigation while it cannot get a location."""
+
+
+def location_unavailable(boxes: Sequence[OCRBox]) -> bool:
+    text = " ".join(gbl_vision.normalize(box.text) for box in boxes)
+    return "failed to detect location" in text or "gps signal not found" in text
+
+
 LOADING_MARKERS = (
     "photo disc",
     "remember to be alert",
@@ -725,11 +761,49 @@ LOADING_MARKERS = (
 )
 
 
+def loading_illustration(image: Image.Image) -> bool:
+    """Pokemon GO's full-screen loading art: blue-purple field, orange device panel.
+
+    The OnePlus (21 Dec 2026) and the SE (18 Dec 2026) both sat on this
+    variant, which draws no words below the status bar and no bottom progress
+    bar, so the older text/orange-bar test read it as an unknown screen.
+    """
+    width, height = image.size
+    if width < 20 or height < 20:
+        return False
+    pixels = image.convert("RGB").load()
+    step = max(2, width // 120)
+    total = orange = 0
+    for y in range(int(height * 0.35), int(height * 0.70), step):
+        for x in range(int(width * 0.25), int(width * 0.80), step):
+            total += 1
+            r, g, b = pixels[x, y][:3]
+            if r > 220 and 110 < g < 210 and b < 130:
+                orange += 1
+    if not total or orange / total < 0.05:
+        return False
+    total = backdrop = 0
+    for y in range(int(height * 0.08), int(height * 0.98), step):
+        for x in range(0, width, step):
+            total += 1
+            r, g, b = pixels[x, y][:3]
+            if b > g >= r and b - r > 25 and b > 170 and r < 230:
+                backdrop += 1
+    return bool(total) and backdrop / total >= 0.20
+
+
+def events_page(boxes: Sequence[OCRBox]) -> bool:
+    """The "All Events" page, whose yellow stripe passes for the loading bar (razr, 22 Dec 2026)."""
+    return find_box(boxes, "all events", exact=True) is not None and find_box(boxes, "happening now") is not None
+
+
 def _looks_loading(image: Image.Image, boxes: Sequence[OCRBox]) -> bool:
-    """Whether `image`/`boxes` shows Pokemon GO's startup splash or loading bar."""
+    """Whether `image`/`boxes` shows Pokemon GO's startup splash or loading screen."""
     text = text_of(boxes)
     if any(marker in text for marker in LOADING_MARKERS):
         return True
+    if events_page(boxes):
+        return False
     width, height = image.size
     if width < 20 or height < 20:
         return False
@@ -747,7 +821,63 @@ def _looks_loading(image: Image.Image, boxes: Sequence[OCRBox]) -> bool:
                 hits += 1
         if hits >= len(cols) * 0.45:
             return True
-    return False
+    return loading_illustration(image)
+
+
+def trainer_level_up(boxes: Sequence[OCRBox]) -> bool:
+    """The trainer level-up page: LEVEL, its three stat captions, CLAIM REWARDS."""
+    stats = sum(find_box(boxes, word) is not None for word in ("caught", "visited", "explored"))
+    return (find_box(boxes, "level", exact=True) is not None and stats >= 2
+            and find_box(boxes, "claim rewards", "claim reward") is not None)
+
+
+STATUS_BAR_FRACTION = 0.05
+
+
+def textless_reveal(image: Image.Image, boxes: Sequence[OCRBox]) -> bool:
+    """A full-screen reveal with no words below the status bar and no map."""
+    if home.on_map(image):
+        return False
+    limit = image.height * STATUS_BAR_FRACTION
+    return all(box.center_y <= limit for box in boxes)
+
+
+def trade_offer_preview(boxes: Sequence[OCRBox]) -> bool:
+    """The trade offer preview screen (NEXT plus CP/HP range arrows), not buddy play."""
+    if find_box(boxes, "next", exact=True) is None:
+        return False
+    return (
+        any(re.search(r"\bcp\s*\d+\s*>\s*cp\s*\d+", b.text, re.I) for b in boxes)
+        and any(re.search(r"\bhp\s*\d+\s*>\s*hp\s*\d+", b.text, re.I) for b in boxes)
+    )
+
+
+def snapshot_share_screen(boxes: Sequence[OCRBox]) -> bool:
+    """The buddy snapshot share/sticker screen, left only via its top-left exit door."""
+    return (find_box(boxes, "share", exact=True) is not None
+            and find_box(boxes, "featured", "recent", "flair", "messages") is not None)
+
+
+pairing_cancel_box = gbl_vision.pairing_cancel_box
+
+
+def _plain(text: str) -> str:
+    """OCR text without accents or stray quotes: snow read "CP456" as 'čp456"' (22 Dec 2026)."""
+    text = unicodedata.normalize("NFKD", text).lower()
+    return re.sub(r"[^a-z0-9/ ]", "", text).strip()
+
+
+def encounter_screen(image: Image.Image, boxes: Sequence[OCRBox]) -> bool:
+    """A wild encounter: "CP 107" over the Pokémon, and no HP line (that is a Pokémon's own page).
+
+    OCR joins the label into "Goomy / CP 399" as often as not (22 Dec 2026)."""
+    # The storage grid is all CP labels; an encounter has exactly one.
+    if storage_open(boxes):
+        return False
+    labels = [b for b in boxes if re.fullmatch(r"(?:.*/)?\s*cp\s*\d{1,5}", _plain(b.text))]
+    cp = len(labels) == 1 and labels[0].center_y < .5 * image.height
+    hp = any(re.search(r"\d+\s*/\s*\d+\s*hp", b.text, re.I) for b in boxes)
+    return cp and not hp
 
 
 class Phone:
@@ -759,6 +889,7 @@ class Phone:
         self.shots = shots
         self.dry_run = dry_run
         self.ios = isinstance(target, home.IOSTarget) or getattr(target, "platform", None) == "ios"
+        self.dismiss_pairing = True
 
     def say(self, message: str) -> None:
         print(f"[{self.name}] {message}", flush=True)
@@ -767,8 +898,21 @@ class Phone:
         return await self.target.screenshot()
 
     async def read(self) -> tuple[Image.Image, list[OCRBox]]:
-        image = await self.look()
-        boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+        for _ in range(2):
+            remote_read = getattr(self.target, "read_screen", None)
+            if remote_read is None:
+                image = await self.look()
+                boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+            else:
+                image, boxes = await remote_read()
+            if self.dismiss_pairing and not self.ios and not self.dry_run:
+                cancel_pair = pairing_cancel_box(boxes)
+                if cancel_pair is not None:
+                    self.say("dismissing a Pokemon GO Plus pairing dialog")
+                    await self.tap_box(cancel_pair, image)
+                    await asyncio.sleep(1.5)
+                    continue
+            break
         if self.ios and any("detect location" in b.text.casefold() and b.center_y < .14 * image.height
                             for b in boxes):
             boxes = await asyncio.to_thread(_ios_storage_banner_counts, image, boxes)
@@ -860,11 +1004,50 @@ class Phone:
         except Exception:
             return False
 
+    async def cancel_exit_prompt(self, image, boxes) -> bool:
+        """Answer "Do you want to exit Pokemon GO?" with CANCEL (its OK quits), then let the map redraw."""
+        # A friend's Weekly Challenge invitation covers the map, ignores BACK and has
+        # no X (samsung, 22 Dec 2026).  Joining is the owner's choice.
+        later = find_box(boxes, "maybe later", exact=True)
+        if later is not None and find_box(boxes, "choose group", "weekly challenge") is not None:
+            self.say("putting off a Weekly Challenge invitation")
+            await self.tap_box(later, image)
+            await asyncio.sleep(2)
+            return True
+        if find_box(boxes, "exit pokemon go") is None:
+            return False
+        cancel = find_box(boxes, "cancel", exact=True)
+        if cancel is None:
+            return False
+        self.say("cancelling the exit prompt")
+        await self.tap_box(cancel, image)
+        for _ in range(5):
+            await asyncio.sleep(1.5)
+            if home.on_map(await self.look()):
+                break
+        return True
+
+    async def close_battle_page(self, image, boxes) -> bool:
+        """Press the Battle page's X once and wait for the map: it fades out over
+        seconds, and more presses meanwhile land on whatever comes next (moto-g
+        and samsung lost their GO Plus reconnects to that, 22 Dec 2026)."""
+        if not battle_page(image, boxes):
+            return False
+        self.say("closing the Battle page")
+        await self.tap(close_button(image) or [image.width // 2, int(image.height * 0.939)], image)
+        for _ in range(8):
+            await asyncio.sleep(1.5)
+            if home.on_map(await self.look()):
+                break
+        return True
+
     async def go_home(self) -> Image.Image:
         """Back out to the map; a few tries, then the game's own restore."""
-        loading_deadline = time.monotonic() + 60.0
+        loading_deadline = time.monotonic() + LOADING_GRACE_SECONDS
+        loading_restarts = 0
         last_back_small: Image.Image | None = None
         attempt = 0
+        expired_notices = 0
         while attempt < 9:
             prev_back_small = last_back_small
             last_back_small = None
@@ -881,6 +1064,17 @@ class Phone:
                 await self.target.restore()
                 await asyncio.sleep(8)
             image = await self.look()
+            if excellent_throw_ios.locate_encounter_buttons(image) is not None:
+                # The ball in hand passes for the map's Poke Ball, so an open
+                # encounter blocked every later step (moto-g, SE, samsung, 22 Dec
+                # 2026).  A reward's Pokemon stays claimable after running.
+                boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+                if encounter_screen(image, boxes):
+                    self.say("leaving an open encounter")
+                    await self.tap([round(image.width * .10), round(image.height * (.08 if self.ios else .069))], image)
+                    await asyncio.sleep(3)
+                    attempt += 1
+                    continue
             if home.on_map(image):
                 # A friendship level-up ("now Great/Ultra/Best/Forever Friends!
                 # ... USE LUCKY EGG") lies over the map, which still reads as
@@ -906,6 +1100,19 @@ class Phone:
                     attempt += 1
                     await asyncio.sleep(1.5)
                     continue
+                # The in-game NOTIFICATIONS / NEWS page: its teal X at the
+                # foot passes the Poke Ball test, so every ph-1 step "went home"
+                # onto it and tapped the buddy portrait into a gift row (26 Nov).
+                if find_box(boxes, "notifications", exact=True) and find_box(boxes, "news", exact=True):
+                    self.say("closing the Notifications page")
+                    point = close_button(image)
+                    if point is not None:
+                        await self.tap(point, image)
+                    else:
+                        await self.back(image)
+                    await asyncio.sleep(2)
+                    attempt += 1
+                    continue
                 # The Item Bag passes the Poke Ball test too: the Charmander
                 # sticker's red over the pale page reads as the ball.  bag_step
                 # then "went home" with the bag still open, and the gift step's
@@ -915,6 +1122,9 @@ class Phone:
                     self.say("the Item Bag is still open; closing it")
                     await self.tap(close_button(image) or [image.width // 2, int(image.height * 0.933)], image)
                     await asyncio.sleep(2)
+                    attempt += 1
+                    continue
+                if await self.close_battle_page(image, boxes):
                     attempt += 1
                     continue
                 if detail_page(boxes):
@@ -929,6 +1139,28 @@ class Phone:
                     await asyncio.sleep(2)
                     attempt += 1
                     continue
+                if mega_bonus_card(boxes):
+                    # The card the game opens after a Mega Evolution. Its OK
+                    # button sits where the Poké Ball does, so the map check
+                    # above accepted it as the map and the step that followed
+                    # the evolution had nowhere to go.
+                    self.say("closing the Mega Evolution Bonus card")
+                    ok = find_box(boxes, "ok", exact=True)
+                    if ok is not None:
+                        await self.tap_box(ok, image)
+                    else:
+                        await self.back(image)
+                    await asyncio.sleep(1.5)
+                    attempt += 1
+                    continue
+                if self.dismiss_pairing and not self.ios:
+                    cancel_pair = pairing_cancel_box(boxes)
+                    if cancel_pair is not None:
+                        self.say("dismissing a Pokemon GO Plus pairing dialog")
+                        await self.tap_box(cancel_pair, image)
+                        await asyncio.sleep(1.5)
+                        attempt += 1
+                        continue
                 if find_box(boxes, *MAP_OVERLAY_WORDS) is None:
                     return image
                 self.say("dismissing a card over the map")
@@ -937,6 +1169,54 @@ class Phone:
                 attempt += 1
                 continue
             boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+            # "You're going too fast!" covers the map until answered, and no
+            # BACK clears it (Samsung, 17 Dec 2026). I'M A PASSENGER does.
+            passenger = find_box(boxes, "passenger")
+            if passenger is not None and find_box(boxes, "going too fast"):
+                self.say("answering the speed warning: I'M A PASSENGER")
+                await self.tap_box(passenger, image)
+                await asyncio.sleep(1.5)
+                attempt += 1
+                continue
+            if self.dismiss_pairing and not self.ios:
+                cancel_pair = pairing_cancel_box(boxes)
+                if cancel_pair is not None:
+                    self.say("dismissing a Pokemon GO Plus pairing dialog")
+                    await self.tap_box(cancel_pair, image)
+                    await asyncio.sleep(1.5)
+                    attempt += 1
+                    continue
+            ok = find_box(boxes, "ok", exact=True)
+            if ok is not None and find_box(boxes, "pokemon caught") is not None:
+                # BACK does nothing on the catch summary (moto-g, 22 Dec 2026).
+                self.say("closing a catch summary")
+                await self.tap_box(ok, image)
+                await asyncio.sleep(3)
+                attempt += 1
+                continue
+            if ok is not None and mega_bonus_card(boxes):
+                self.say("closing the Mega Evolution Bonus card")
+                await self.tap_box(ok, image)
+                await asyncio.sleep(1.5)
+                attempt += 1
+                continue
+            if ok is not None and (find_box(boxes, "trade expired", "trade was canceled", "trade was cancelled")
+                                   or (find_box(boxes, "trade") and find_box(boxes, "expired"))):
+                if expired_notices >= 20:
+                    break
+                self.say("closing an expired-trade notice")
+                await self.tap_box(ok, image)
+                expired_notices += 1
+                await asyncio.sleep(.8)
+                continue
+            # Party Play's three-hour limit (2 Dec: the Pro Max stopped a
+            # 48-trade run on "The party has ended." four times in a row).
+            if ok is not None and find_box(boxes, "party has ended", "party can only last"):
+                self.say("closing a party-ended notice")
+                await self.tap_box(ok, image)
+                await asyncio.sleep(1.5)
+                attempt += 1
+                continue
             # The Local Trade Pokémon picker can ignore Android BACK. Its X
             # leaves the picker, then the game may ask to cancel the trade.
             yes = find_box(boxes, "yes", exact=True)
@@ -949,9 +1229,36 @@ class Phone:
                 point = close_button(image)
                 if point and not keyboard_up(boxes):
                     await self.tap(point, image)
-                    await asyncio.sleep(1.5)
+                    # The game can keep the trade picker up for tens of seconds
+                    # after its X until it drops the trade; nine quick tries ran
+                    # out first on the OnePlus (4 Dec 2026, 16:31).
+                    await self.settle(lambda _i, b: not (find_box(b, "pokemon", exact=True)
+                                                         and find_box(b, "special trades remaining")),
+                                      timeout=TRADE_PICKER_CANCEL_WAIT)
                     attempt += 1
                     continue
+            # A "Set Nickname" dialog left open on a Pokemon's page holds
+            # through BACK and a restore; every ph-1 step failed on it
+            # (26 Nov).  CANCEL keeps the name as it was; OK is never pressed.
+            if find_box(boxes, "set nickname"):
+                cancel = find_box(boxes, "cancel", exact=True)
+                self.say("cancelling a Set Nickname dialog")
+                if cancel is not None:
+                    await self.tap_box(cancel, image)
+                elif not self.ios:
+                    ime_shown = keyboard_up(boxes)
+                    if not ime_shown and hasattr(self.target, "_adb"):
+                        ime = await asyncio.to_thread(self.target._adb, "shell", "dumpsys input_method")
+                        ime_shown = bool(re.search(r"\bmInputShown=true\b", getattr(ime, "stdout", "") or ""))
+                    if ime_shown:
+                        await asyncio.to_thread(self.target._adb, "shell", "input keyevent 4")
+                    else:
+                        await self.tap([image.width // 2, int(image.height * 0.6225)], image)
+                else:
+                    await self.tap([image.width // 2, int(image.height * 0.6225)], image)
+                await asyncio.sleep(1.5)
+                attempt += 1
+                continue
             # Pokemon GO's startup safety warning ("Stay aware of your
             # surroundings...") covers the map until OK is tapped.
             notice = gbl_vision.safety_notice_point(boxes, image)
@@ -961,24 +1268,86 @@ class Phone:
                 await asyncio.sleep(2.5)
                 attempt += 1
                 continue
-            if _looks_loading(image, boxes) and time.monotonic() < loading_deadline:
-                self.say("Pokemon GO is still loading; waiting for the map")
-                await asyncio.sleep(4)
+            # "Continue Party Play?" covers the map after a restart or resume;
+            # REJOIN PARTY restores the session (never LEAVE PARTY).
+            rejoin = gbl_vision.party_play_rejoin_point(boxes)
+            if rejoin is not None:
+                self.say("rejoining Party Play prompt")
+                await self.tap(rejoin, image)
+                await asyncio.sleep(2.5)
+                attempt += 1
                 continue
+            if find_box(boxes, "height record", "weight record") is not None:
+                # Its pale X sits on cyan, and the camera above it read as the
+                # buddy's snapshot screen (moto-g's Psyduck, 22 Dec 2026).
+                self.say("closing a size record card")
+                await self.tap(close_button(image) or pale_close_button(image)
+                               or [image.width // 2, int(image.height * .94)], image)
+                await asyncio.sleep(2)
+                attempt += 1
+                continue
+            if events_page(boxes):
+                self.say("closing the All Events page")
+                await self.tap(close_button(image) or [image.width // 2, int(image.height * .945)], image)
+                await asyncio.sleep(2)
+                attempt += 1
+                continue
+            if _looks_loading(image, boxes):
+                if time.monotonic() < loading_deadline:
+                    self.say("Pokemon GO is still loading; waiting for the map")
+                    await asyncio.sleep(4)
+                    continue
+                restart = getattr(self.target, "restart_game", None)
+                if loading_restarts == 0 and callable(restart) and not self.dry_run:
+                    loading_restarts += 1
+                    self.say("Pokemon GO is stuck on its loading screen; restarting it")
+                    try:
+                        await restart()
+                    except Exception as exc:
+                        self.say(f"restarting Pokemon GO failed: {exc}")
+                    else:
+                        loading_deadline = time.monotonic() + LOADING_RESTART_GRACE_SECONDS
+                        attempt = 0
+                        continue
+                self.say("Pokemon GO stayed on its loading screen; giving up on the map")
             # Cards whose only way off is their own button: the Weekly
-            # Challenge (SE, 4 Nov), GO Battle League welcome card, and similar
-            # progress cards say LET'S GO!.
+            # Challenge (SE, 4 Nov: LET'S GO!; 28 Nov: CLAIM REWARDS!), the
+            # Monday Adventure Sync report ("You walked ... last week!" /
+            # "CLAIM REWARD!"), GO Battle League welcome card, the new-season
+            # SEASON RESULTS / RANK AND STATS card over the Battle page (2 Dec:
+            # every phone's walk home looped on it), and similar progress cards.
+            weekly_sync = find_box(boxes, "last week") is not None or (
+                find_box(boxes, "eggs hatched") is not None
+                and find_box(boxes, "calories", "candy found") is not None
+            )
             go = (
-                find_box(boxes, "let s go", "lets go")
-                if find_box(boxes, "weekly challenge", "challenge", "battle league")
+                find_box(boxes, "let s go", "lets go", "claim rewards", "claim reward", "continue")
+                if weekly_sync or find_box(boxes, "weekly challenge", "challenge", "battle league",
+                                           "season results", "rank and stats")
                 else None
             )
+            # A trainer level-up ("LEVEL 22", POKEMON CAUGHT / POKESTOPS
+            # VISITED / TOTAL KM EXPLORED) covers the map until CLAIM REWARDS
+            # (OnePlus, 17 Dec: buddy-again gave up on it). Never SHARE.
+            if go is None and (trainer_level_up(boxes) or find_box(boxes, "pokestop showcase") is not None):
+                go = find_box(boxes, "claim rewards", "claim reward")
             if go is not None:
-                self.say("pressing LET'S GO! on a challenge card")
+                self.say(f"pressing {go.text!r} on a challenge card")
                 await self.tap_box(go, image)
                 await asyncio.sleep(2)
                 attempt += 1
                 continue
+            # Claimed Weekly Challenge / Research Breakthrough rewards can pop up
+            # "A mysterious Pokémon has appeared!" with START ENCOUNTER / LATER.
+            # LATER defers the encounter safely to the research stack.
+            if find_box(boxes, "start encounter", "mysterious pokemon") is not None:
+                later = find_box(boxes, "later", exact=True)
+                if later is not None:
+                    self.say("deferring a mysterious Pokemon encounter card (LATER)")
+                    await self.tap_box(later, image)
+                    await asyncio.sleep(2)
+                    attempt += 1
+                    continue
             if find_box(boxes, *INFO_MODAL_WORDS) is not None:
                 point = close_button(image) or pale_close_button(image)
                 self.say("dismissing a stamp rally / info modal")
@@ -1004,6 +1373,9 @@ class Phone:
                 await asyncio.sleep(1)
                 attempt += 1
                 continue
+            if await self.close_battle_page(image, boxes):
+                attempt += 1
+                continue
             if detail_page(boxes):
                 self.say("closing a Pokemon's page")
                 point = close_button(image)
@@ -1016,16 +1388,23 @@ class Phone:
                 continue
             # An egg hatching ("Oh?", then the Pokemon) waits for taps, and
             # BACK does nothing to it (sample-android-b, 4 Nov).
-            # Not the search panel's "Hatched" filter chip (SE trade picker, 4 Nov).
+            # Not the search panel's "Hatched" filter chip (SE trade picker, 4 Nov),
+            # nor the Monday Adventure Sync "11 Eggs Hatched" summary (SE, 7 Dec).
             search_drawer = find_box(boxes, "recommended", "favorite", "recent", "see less", "see more")
-            if find_box(boxes, "oh", exact=True) or (
-                    find_box(boxes, "hatched") and not search_drawer and not storage_open(boxes)):
+            if not weekly_sync and (find_box(boxes, "oh", exact=True) or (
+                    find_box(boxes, "hatched") and not search_drawer and not storage_open(boxes))):
                 if keyboard_up(boxes) and not self.ios:
                     await asyncio.to_thread(self.target._adb, "shell", "input keyevent 4")
                 self.say("an egg is hatching; tapping through it")
                 for _ in range(6):
                     await asyncio.sleep(3)
                     await self.tap([image.width // 2, int(image.height * 0.45)], image)
+                attempt += 1
+                continue
+            # The game's exit prompt means the map is right behind it. It used to
+            # be answered on two tries only; on the rest BACK bounced between the
+            # map and the prompt until the tries ran out (moto-g, 22 Dec 2026).
+            if await self.cancel_exit_prompt(image, boxes):
                 attempt += 1
                 continue
             if attempt == 3:
@@ -1063,15 +1442,6 @@ class Phone:
                             # keyboard app is the one thing that took it down.
                             await asyncio.to_thread(self.target._adb, "shell",
                                                     "am force-stop com.google.android.inputmethod.latin")
-                    await asyncio.sleep(1.5)
-                    attempt += 1
-                    continue
-                # "This trade with ... has expired." queues up after a cancelled
-                # trade, one card per trade; each takes its OK (SE, 4 Nov).
-                ok = find_box(boxes, "ok", exact=True)
-                if ok is not None and find_box(boxes, "expired") is not None:
-                    self.say("closing an expired-trade notice")
-                    await self.tap_box(ok, image)
                     await asyncio.sleep(1.5)
                     attempt += 1
                     continue
@@ -1120,6 +1490,21 @@ class Phone:
                 await asyncio.sleep(2)
                 attempt += 1
                 continue
+            if snapshot_share_screen(boxes) or (
+                camera_button(image) is not None
+                and close_button(image) is None
+                and not storage_open(boxes)
+                and not trade_offer_preview(boxes)
+                and find_box(boxes, "next", exact=True) is None
+                and find_box(boxes, "battle", "rewards", "choose", "pokemon", "items") is None
+            ):
+                door = exit_door(image)
+                if door is not None:
+                    self.say("leaving the buddy play or snapshot screen")
+                    await self.tap(door, image)
+                    await asyncio.sleep(2)
+                    attempt += 1
+                    continue
             if home.main_menu_open(image):
                 point = close_button(image) or main_menu_close_button(image) or [
                     image.width // 2, int(image.height * 0.915),
@@ -1131,14 +1516,25 @@ class Phone:
             if not self.ios and prev_back_small is not None:
                 now_small = image.convert("L").resize((60, 120))
                 diff = sum(abs(a - b) for a, b in zip(now_small.getdata(), prev_back_small.getdata())) / (60 * 120)
-                if diff < 2.0:
-                    point = close_button(image) or pale_close_button(image)
+                gbl_card = (find_box(boxes, "battle", exact=True) is not None
+                            and find_box(boxes, "go battle league", "rewards") is not None)
+                if diff < 2.0 or gbl_card:
+                    point = close_button(image) or pale_close_button(image) or exit_door(image)
                     if point is not None:
                         self.say("BACK did not leave this screen; tapping its close button")
                         await self.tap(point, image)
                         await asyncio.sleep(2)
                         attempt += 1
                         continue
+            # A reward reveal with no words at all (SE, 17 Dec: a binoculars
+            # card sat there through gym/bag/buddy-again) waits for a tap on
+            # the card; iOS has no BACK and the card has no close button.
+            if self.ios and textless_reveal(image, boxes):
+                self.say("tapping a wordless reveal card to open it")
+                await self.tap([image.width // 2, image.height // 2], image)
+                await asyncio.sleep(2.5)
+                attempt += 1
+                continue
             if not await self.back(image):
                 if attempt >= 4:
                     break
@@ -1152,6 +1548,11 @@ class Phone:
             await asyncio.sleep(2)
             attempt += 1
         image = await self.look()
+        if not home.on_map(image):
+            # The last try's BACK can be what raised the prompt.
+            boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+            if await self.cancel_exit_prompt(image, boxes):
+                image = await self.look()
         if home.on_map(image):
             return image
         raise StepFailed(f"could not get back to the map (screen saved: {self.save(image, 'not-home')})")
@@ -1205,20 +1606,54 @@ async def open_storage(phone: Phone) -> tuple[Image.Image, list[OCRBox]]:
     return image, boxes
 
 
-async def open_tag(phone: Phone, tag: str) -> int:
-    """Storage -> TAGS -> the tag's grid.  Answers the tag's Pokemon count."""
+def left_storage(image: Image.Image, boxes: Sequence[OCRBox]) -> bool:
+    """The map is showing, not any storage page."""
+    return find_box(boxes, "tags", exact=True) is None and home.find_pokeball(image) is not None
+
+
+async def open_tag(phone: Phone, tag: str, *, rewind: bool = True) -> int:
+    """Storage -> TAGS -> the tag's grid.  Answers the tag's Pokemon count.
+
+    `rewind` pulls the tag list back to its top before scanning down it.
+    """
     image, boxes = await open_storage(phone)
     tags = find_box(boxes, "tags", exact=True)
     if tags is None:
         raise StepFailed("no TAGS tab in storage")
     await phone.tap_box(tags, image)
+    # Wait for the page to change: pulling down on the Pokemon grid closes
+    # storage, and the scan then read the map (OnePlus, 21 Dec 2026).
+    ok, image, boxes = await phone.settle(
+        lambda i, b: not grid_tiles(b, i.width, i.height), timeout=4)
+    # The TAGS list remembers where it was last left, so go back to its top
+    # first, in short pulls that stop as soon as the list no longer moves.
+    if rewind and ok and tag_title(boxes, tag) is None:
+        before = None
+        for _ in range(10):
+            image, boxes = await phone.read()
+            labels = [gbl_vision.normalize(box.text) for box in boxes if box.y > image.height * 0.18]
+            if tag_title(boxes, tag) is not None or labels == before or left_storage(image, boxes):
+                break
+            before = labels
+            await phone.swipe([image.width // 2, int(image.height * 0.45)],
+                              [image.width // 2, int(image.height * 0.70)], image, 0.6, scroll=True)
+        if left_storage(image, boxes):
+            # Pulling down with the list already at its top closes storage on
+            # the razr (21 Dec 2026).  It is at the top, then: open it again
+            # and only scan down.
+            phone.say("mega: storage closed at the top of the tag list; opening it again")
+            return await open_tag(phone, tag, rewind=False)
     title = None
     last_labels: list[str] = []
+    end_of_list = False
     for _ in range(12):
         ok, image, boxes = await phone.settle(lambda _i, b: tag_title(b, tag) is not None, timeout=4)
         title = tag_title(boxes, tag)
         if title is not None:
             break
+        if left_storage(image, boxes):
+            raise StepFailed(f"storage closed while looking for the {tag!r} tag "
+                             f"(screen saved: {phone.save(image, 'left-storage')})")
         # The TAGS tap did not take (the SE, 19 Nov): the swipe below then
         # landed on the Pokemon grid as a tap and opened a Pokemon's page.
         # Check where we are before scrolling anything.
@@ -1237,6 +1672,7 @@ async def open_tag(phone: Phone, tag: str) -> int:
             continue
         labels = [gbl_vision.normalize(box.text) for box in boxes if box.y > image.height * 0.18]
         if labels and labels == last_labels:
+            end_of_list = True
             break
         last_labels = labels
         # Tags further down the list: scroll the cards up.
@@ -1244,7 +1680,13 @@ async def open_tag(phone: Phone, tag: str) -> int:
                           [image.width // 2, int(image.height * 0.35)], image, 0.6, scroll=True)
         await asyncio.sleep(1.5)
     if title is None:
-        raise StepFailed(f"no tag named {tag!r} on the TAGS page "
+        if end_of_list:
+            # The whole list was read and this tag is not in it.  That is a
+            # fact about the account, not a failed step (the OnePlus carries
+            # only '98Plus', 21 Dec 2026).
+            raise StepFailed(f"no tag named {tag!r} on the TAGS page "
+                             f"(screen saved: {phone.save(image, 'no-tag')})")
+        raise StepFailed(f"could not find the {tag!r} tag after scrolling the TAGS page "
                          f"(screen saved: {phone.save(image, 'no-tag')})")
     await phone.tap_box(title, image)
     ok, image, boxes = await phone.settle(lambda _i, b: tag_grid(_i, b, tag))
@@ -1407,6 +1849,36 @@ async def mega_evolve(phone: Phone, button: MegaButton, image: Image.Image) -> b
         await asyncio.sleep(2)
     phone.save(image, "mega-unfinished")
     return False
+
+
+async def retry_free_evolve(phone: Phone) -> bool:
+    """One more try when the page is back up, not evolved and still free.
+
+    The SE's Charizard sat on its own page after YES did not take, and the free
+    evolution was given up on (22 Dec 2026).  Every cost check runs again.
+    """
+    image, boxes = await phone.read()
+    if not detail_page(boxes):
+        return False
+    if mega_active(boxes):
+        return True
+    image, boxes, button = await reveal_mega_button(phone)
+    if button is None or button.cost is not None or cost_printed(image, button):
+        return False
+    phone.say("mega: the evolution did not start; pressing the free button once more")
+    return await mega_evolve(phone, button, image)
+
+
+def mega_bonus_card(boxes: Sequence[OCRBox]) -> bool:
+    """The Mega Evolution Bonus card the game opens after an evolution.
+
+    It draws its OK button where the Poke Ball sits, so the map check reads
+    the card as the map and the step that follows an evolution cannot get
+    anywhere ("could not get back to the map", the razr, 21 Dec 2026).
+    """
+    return (find_box(boxes, "mega evolution bonus") is not None
+            or (find_box(boxes, "candy boost types") is not None
+                and find_box(boxes, "bonuses earned") is not None))
 
 
 async def open_page(phone: Phone, timeout: float = 20) -> tuple[bool, Image.Image, list[OCRBox]]:
@@ -1669,6 +2141,9 @@ async def mega_step(phone: Phone, tag: str) -> Report:
         if not ok:
             line = f"{tile}: its page did not open"
             report.ok = False
+            # Kept, because a tile that will not open is the one failure here
+            # with no other trace: the screen says what was on it.
+            phone.save(image, "no-page-" + tile)
             phone.say(f"mega: {line}")
             report.lines.append(line)
             return
@@ -1710,7 +2185,7 @@ async def mega_step(phone: Phone, tag: str) -> Report:
                         f"{', Max Mega' if picks[-1].maxed else ''})")
             elif phone.dry_run:
                 line = f"{name}: free; would Mega Evolve (dry run)"
-            elif await mega_evolve(phone, button, image):
+            elif await mega_evolve(phone, button, image) or await retry_free_evolve(phone):
                 evolved += 1
                 line = f"{name}: Mega Evolved (free)"
             else:
@@ -1719,7 +2194,20 @@ async def mega_step(phone: Phone, tag: str) -> Report:
         phone.say(f"mega: {line}")
         report.lines.append(line)
 
-    count, looked = await walk_tag(phone, tag, survey)
+    try:
+        count, looked = await walk_tag(phone, tag, survey)
+    except StepFailed as exc:
+        if "no tag named" in str(exc):
+            # The whole TAGS list was read and this account has no such tag:
+            # the OnePlus carries only '98Plus' (21 Dec 2026).  There is
+            # nothing to Mega Evolve, which is a fact about the account and
+            # not a failed step.
+            phone.say(f"mega: no {tag!r} tag on this phone; nothing to Mega Evolve")
+            report.detail = f"no {tag!r} tag on this phone; nothing to Mega Evolve"
+            report.lines.append(report.detail)
+            await phone.go_home()
+            return report
+        raise
     phone.say(f"mega: the {tag!r} tag holds {count} Pokemon")
     for extra in EXTRA_MEGA_TAGS:
         if extra.casefold() == tag.casefold():
@@ -1797,7 +2285,7 @@ async def mega_step(phone: Phone, tag: str) -> Report:
                     line = f"{pick.name}: no longer free; skipped"
                 elif phone.dry_run:
                     line = f"{pick.name}: would Mega Evolve (dry run, Master League pick)"
-                elif await mega_evolve(phone, button, image):
+                elif await mega_evolve(phone, button, image) or await retry_free_evolve(phone):
                     evolved += 1
                     line = f"{pick.name}: Mega Evolved (free, Master League pick)"
                 else:
@@ -1834,6 +2322,7 @@ async def play_screen(phone: Phone, timeout: float = 15) -> Image.Image | None:
     """Wait for the play screen's berry and camera buttons to be drawn."""
     deadline = time.monotonic() + timeout
     camera_only = None
+    polls = 0
     while time.monotonic() < deadline:
         image = await phone.look()
         if berry_button(image) is not None and camera_button(image) is not None:
@@ -1844,6 +2333,17 @@ async def play_screen(phone: Phone, timeout: float = 15) -> Image.Image | None:
             # Razz in the bag): the play screen is up all the same.
             if time.monotonic() - camera_only >= 4:
                 return image
+        else:
+            polls += 1
+            if polls % 3 == 0 and phone.dismiss_pairing and not phone.ios and not phone.dry_run:
+                boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+                cancel_pair = pairing_cancel_box(boxes)
+                if cancel_pair is not None:
+                    phone.say("buddy: dismissing a Pokemon GO Plus pairing dialog")
+                    await phone.tap_box(cancel_pair, image)
+                    camera_only = None
+                    await asyncio.sleep(1.5)
+                    continue
         await asyncio.sleep(POLL_GAP)
     return None
 
@@ -1876,6 +2376,10 @@ def first_feed_berry(boxes: Sequence[OCRBox]) -> OCRBox | None:
         if box is not None:
             return box
     return None
+
+
+def golden_razz_tile(boxes: Sequence[OCRBox]) -> OCRBox | None:
+    return find_box(boxes, GOLDEN_RAZZ, f"{GOLDEN_RAZZ} berry", exact=True)
 
 
 def berry_allowed(name: str, golden_ok: bool) -> bool:
@@ -1921,6 +2425,13 @@ def held_berry_coloured(image: Image.Image) -> bool:
 async def refuse(phone: Phone, image: Image.Image, why: str, holding: bool = False) -> Fed:
     """Feed nothing: put any held berry back, close the picker, and say why."""
     shot = phone.save(image, "berry-refused")
+    if not phone.ios:
+        boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+        cancel_pair = pairing_cancel_box(boxes)
+        if cancel_pair is not None:
+            phone.say("buddy: dismissing a Pokemon GO Plus pairing dialog")
+            await phone.tap_box(cancel_pair, image)
+            await asyncio.sleep(1.5)
     if holding:
         # The berry chip's X, top-left, drops the berry without throwing it.
         await phone.tap([int(image.width * BERRY_CHIP_X[0]), int(image.height * BERRY_CHIP_X[1])], image)
@@ -1998,9 +2509,8 @@ async def feed(phone: Phone, golden_ok: bool = True) -> Fed:
                                                 int(image.height * BERRY_FALLBACK[1])], image)
     # The picker slides up: its header can read before the berry labels are
     # drawn ("ERRIE" and nothing else, sample-android-b), so wait for the label itself.
-    golden = gbl_vision.normalize(GOLDEN_RAZZ)
     ok, image, boxes = await phone.settle(
-        lambda _i, b: find_box(b, *FEED_BERRIES, golden, exact=True) is not None, timeout=8)
+        lambda _i, b: first_feed_berry(b) is not None or golden_razz_tile(b) is not None, timeout=8)
     if not ok and not berry_picker(image, boxes):
         if await cancel_effect(phone, image, boxes):
             return Fed("an Adventure Effect card opened instead of the berries; cancelled",
@@ -2017,36 +2527,40 @@ async def feed(phone: Phone, golden_ok: bool = True) -> Fed:
     # and Poffin never (user, 7 Nov).
     label = first_feed_berry(boxes)
     gold = None
-    if label is None:
-        # The picker may still be sliding: look once more before reaching for gold.
+    count = None
+    # Recheck ordinary berries on each read. Their labels and the Golden
+    # Razz count can appear at different times while the picker slides up.
+    for _ in range(3):
+        if label is not None:
+            break
         await asyncio.sleep(1)
         image, boxes = await phone.read()
         label = first_feed_berry(boxes)
-    if label is None and golden_ok:
-        gold = find_box(boxes, golden, exact=True)
-        count = None
-        # Its "x107" badge can be missed while the picker slides (sample-android-b, 5 Nov).
-        for attempt in range(3):
-            if gold is not None:
-                count = item_count(boxes, gold, image.width, image.height) or badge_count(image, gold)
+        if label is not None or not golden_ok:
+            break
+        gold = golden_razz_tile(boxes)
+        if gold is not None:
+            count = item_count(boxes, gold, image.width, image.height)
+            if count is None:
+                count = await asyncio.to_thread(badge_count, image, gold)
             if count is not None:
                 break
-            await asyncio.sleep(1)
-            image, boxes = await phone.read()
-            gold = find_box(boxes, golden, exact=True)
-        if gold is not None and count is not None and count > GOLDEN_KEEP:
-            label = gold
-            phone.say(f"buddy: no Razz, Nanab or Pinap left; feeding one Golden Razz ({count} in the bag)")
-        else:
-            gold = None
+    fed_golden = label is None and gold is not None and count is not None and count > GOLDEN_KEEP
+    if fed_golden:
+        label = gold
+        phone.say(f"buddy: no Razz, Nanab or Pinap left; feeding one Golden Razz ({count} in the bag)")
     if label is None:
-        if not phone.ios:
-            await phone.back(image)  # close the picker
-        return Fed(f"no Razz, Nanab or Pinap left, and no Golden Razz to spare (needs more than "
-                   f"{GOLDEN_KEEP}, one a session); none fed (screen saved: {phone.save(image, 'berry-picker')})")
-    if label is not gold:
+        if not golden_ok:
+            why = "one Golden Razz was already used this session"
+        elif gold is None:
+            why = "the Golden Razz tile was not seen"
+        elif count is None:
+            why = "the Golden Razz count could not be read"
+        else:
+            why = f"Golden Razz reserve is {count} (feeding requires more than {GOLDEN_KEEP})"
+        return Fed(f"no Razz, Nanab or Pinap seen; {why} (screen saved: {phone.save(image, 'berry-picker')})")
+    if not fed_golden:
         phone.say(f"buddy: feeding a {gbl_vision.normalize(label.text).title()}")
-    fed_golden = label is gold
     # Guards against a Silver Pinap, a Poffin or a second Golden Razz (sample-receiver,
     # 7 Nov: a Silver Pinap was fed after the Nanab tile ran out and the
     # picker redrew).  Any doubt feeds nothing and ends the feeding.
@@ -2060,7 +2574,7 @@ async def feed(phone: Phone, golden_ok: bool = True) -> Fed:
     for _ in range(4):
         await asyncio.sleep(1.2)
         image, again = await phone.read()
-        fresh = find_box(again, name, exact=True)
+        fresh = golden_razz_tile(again) if fed_golden else find_box(again, name, exact=True)
         if fresh is not None and abs(fresh.center_x - label.center_x) <= image.width * 0.03 \
                 and abs(fresh.center_y - label.center_y) <= image.height * 0.02:
             break
@@ -2087,7 +2601,8 @@ async def feed(phone: Phone, golden_ok: bool = True) -> Fed:
                       image, FLICK_SECONDS)
     # The buttons hide while the buddy eats.  A buddy still hungry gets the
     # berry picker back by itself (sample-receiver, sample-android-a); a full one gets the play
-    # screen with the berry button greyed out (sample-android-a after a Golden Razz).
+    # screen with the berry button greyed out on some phones. PH-1 also
+    # reopens the picker after a Golden Razz that earns a treat heart.
     await asyncio.sleep(2)
     where, image = await feed_ready(phone, timeout=30)
     if where is None:
@@ -2118,6 +2633,14 @@ async def feed_ready(phone: Phone, timeout: float = 15) -> tuple[str | None, Ima
         if berry_button(image) is not None and camera_button(image) is not None:
             return "play", image
         boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+        if phone.dismiss_pairing and not phone.ios and not phone.dry_run:
+            cancel_pair = pairing_cancel_box(boxes)
+            if cancel_pair is not None:
+                phone.say("buddy: dismissing a Pokemon GO Plus pairing dialog")
+                await phone.tap_box(cancel_pair, image)
+                camera_only = None
+                await asyncio.sleep(1.5)
+                continue
         if berry_picker(image, boxes):
             return "picker", image
         # Same rule as play_screen: camera and door up for a few seconds with
@@ -2135,7 +2658,39 @@ async def feed_ready(phone: Phone, timeout: float = 15) -> tuple[str | None, Ima
         await asyncio.sleep(POLL_GAP)
 
 
+def rub_command(body: tuple[int, int, int, int], seconds: int = PET_RUB_SECONDS) -> str:
+    """One finger held down and rubbed back and forth over the buddy's middle.
+
+    Separate slow strokes, lifting between them, never moved the oneplus's Snorlax
+    in two minutes; one unbroken rub filled the Play together heart in 12 seconds
+    (22 Dec 2026). The loop runs on the phone, so a slow phone rubs as long as a fast one."""
+    left, top, right, bottom = body
+    middle, reach, tall = (left + right) // 2, int((right - left) * 0.22), bottom - top
+    row = [middle - reach, middle - reach // 3, middle + reach // 3, middle + reach]
+    points = [(x, top + int(tall * share)) for index, share in enumerate((0.38, 0.50, 0.62, 0.50))
+              for x in (row if index % 2 == 0 else row[::-1])]
+    x, y = points[0]
+    moves = "; ".join(f"input motionevent MOVE {a} {b}" for a, b in points)
+    return (f"input motionevent DOWN {x} {y}; end=$(($(date +%s)+{seconds})); "
+            f"while [ $(date +%s) -lt $end ]; do {moves}; done; input motionevent UP {x} {y}")
+
+
+async def rub(phone: Phone) -> str:
+    """Android petting: a rub, and a second in case the buddy moved off under the first."""
+    for _ in range(PET_RUBS):
+        body = buddy_body(await phone.look())
+        if body is None:
+            return "could not find the buddy on screen"
+        result = await asyncio.to_thread(phone.target._adb, "shell", rub_command(body))
+        if getattr(result, "returncode", 0):
+            return "the phone refused the rub"
+        await asyncio.sleep(2)
+    return f"rubbed the buddy {PET_RUBS} times for {PET_RUB_SECONDS} s"
+
+
 async def pet(phone: Phone) -> str:
+    if not phone.ios:
+        return await rub(phone)
     excited = False
     rounds = 0
     for rounds in range(1, PET_ROUNDS + 1):
@@ -2177,10 +2732,18 @@ async def pet(phone: Phone) -> str:
 
 async def leave_play(phone: Phone) -> None:
     """Exit the play screen, and the photo screen a snapshot opens after it."""
-    for _ in range(3):
+    for _ in range(5):
         image = await phone.look()
         if home.on_map(image):
             return
+        if not phone.ios:
+            boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+            cancel_pair = pairing_cancel_box(boxes)
+            if cancel_pair is not None:
+                phone.say("buddy: dismissing a Pokemon GO Plus pairing dialog")
+                await phone.tap_box(cancel_pair, image)
+                await asyncio.sleep(1.5)
+                continue
         # The door, not Android BACK: BACK does nothing on the photo screen a
         # snapshot leads to (sample-android-b).
         door = exit_door(image)
@@ -2212,10 +2775,16 @@ async def feed_berries(phone: Phone, berries: int, report: Report,
             report.lines.append(f"berries: stopped after {fed}: {result.problem}")
             return fed, fed == 0 and (result.unavailable or result.effect), golden_ok
         fed += 1
-        phone.say(f"buddy: fed {fed} ({'full' if result.full else 'still hungry'})")
         if result.full:
+            phone.say(f"buddy: fed {fed} (full)")
             report.lines.append(f"berries: fed {fed}; the buddy is full")
             return fed, False, golden_ok
+        if result.golden:
+            detail = f"fed {fed}, including one Golden Razz"
+            phone.say(f"buddy: {detail}")
+            report.lines.append(f"berries: {detail}")
+            return fed, False, golden_ok
+        phone.say(f"buddy: fed {fed}; checking for another berry")
     if berries:
         report.lines.append(f"berries: fed {fed}, the {berries}-berry limit")
     return fed, False, golden_ok
@@ -2274,13 +2843,23 @@ async def buddy_step(phone: Phone, berries: int) -> Report:
         fed_quick = not fallback
         await close_picker(phone)
         image, boxes = await phone.tap_first(BUDDY_PORTRAIT, buddy_profile, "the buddy profile")
-    play = find_box(boxes, "play", exact=True)
-    if play is None:
-        raise StepFailed("no PLAY! button on the buddy profile")
-    await phone.tap_box(play, image)
-    image = await play_screen(phone)
-    if image is None:
+    play_img = None
+    for attempt in range(3):
+        play = find_box(boxes, "play", exact=True)
+        if play is None:
+            raise StepFailed("no PLAY! button on the buddy profile")
+        await phone.tap_box(play, image)
+        play_img = await play_screen(phone)
+        if play_img is not None:
+            break
+        image, boxes = await phone.read()
+        if attempt < 2 and buddy_profile(image, boxes):
+            phone.say(f"buddy: PLAY! did not open the play screen; trying again ({attempt + 1}/3)")
+            continue
+        break
+    if play_img is None:
         raise StepFailed(f"the play screen did not open (screen saved: {phone.save(await phone.look(), 'no-play')})")
+    image = play_img
 
     if phone.dry_run:
         report.lines.append(
@@ -2294,6 +2873,7 @@ async def buddy_step(phone: Phone, berries: int) -> Report:
             # pressed anyway; feed() says if nothing opens.
             await feed_berries(phone, berries - quick_fed, report, golden_ok)
             await close_picker(phone)
+        phone.say("buddy: taking a snapshot and petting before checking the hearts")
         image = await play_screen(phone) or await phone.look()
         camera = camera_button(image)
         if camera is None:
@@ -2558,7 +3138,7 @@ def plate_fallback(image: Image.Image, boxes: Sequence[OCRBox]) -> OCRBox:
 
 
 async def battle_step(phone: Phone) -> Report:
-    from . import trade_local
+    from . import gbl_android, trade_local
     report = Report("battle", True, "")
     image, boxes = await phone.tap_first(BUDDY_PORTRAIT, buddy_profile, "the buddy profile")
     name = buddy_name(image, boxes)
@@ -2641,6 +3221,20 @@ async def battle_step(phone: Phone) -> Report:
     await phone.tap_box(find_box(boxes, "master league", exact=True), image)
     ok, image, boxes = await phone.settle(lambda _i, b: find_box(b, "use this party") is not None)
     if not ok:
+        # Master League is locked on some accounts (OnePlus, 21 Dec 2026);
+        # its card is still named but the tap is ignored. Great and Ultra
+        # League sit on the same chooser and award the same buddy heart.
+        for league in ("great league", "ultra league"):
+            alternative = find_box(boxes, league, exact=True)
+            if alternative is None:
+                continue
+            phone.say(f"battle: Master League did not open; trying {league}")
+            await phone.tap_box(alternative, image)
+            ok, image, boxes = await phone.settle(
+                lambda _i, b: find_box(b, "use this party") is not None, timeout=8)
+            if ok:
+                break
+    if not ok:
         raise StepFailed(f"the party screen did not open (screen saved: {phone.save(image, 'no-party')})")
 
     wanted = gbl_vision.normalize(name)
@@ -2699,15 +3293,17 @@ async def battle_step(phone: Phone) -> Report:
     slot = party_index(image, boxes, wanted)
     await phone.tap_box(find_box(boxes, "use this party"), image)
 
-    ok, image, boxes = await phone.settle(lambda i, b: header_cp(i, b) is not None, timeout=30)
+    ok, image, boxes = await phone.settle(
+        lambda i, b: header_cp(i, b) is not None or gbl_android.shield_prompt_text(b), timeout=30)
     if not ok:
         raise StepFailed(f"the battle never started (screen saved: {phone.save(image, 'no-battle')})")
     phone.save(image, "battle-started")
     # The run button is drawn a moment after the header.  Running during the
     # "GO" countdown earned no Battle together heart on the slow sample-android-a
     # (7 Nov), so the battle is let start properly first.
-    await asyncio.sleep(BATTLE_SETTLE_SECONDS)
-    image, boxes = await phone.read()
+    if not gbl_android.shield_prompt_text(boxes):
+        await asyncio.sleep(BATTLE_SETTLE_SECONDS)
+        image, boxes = await phone.read()
     if slot and wanted not in lead_name(image, boxes):
         bench = bench_labels(image, boxes)
         if len(bench) >= slot:
@@ -2733,6 +3329,11 @@ async def battle_step(phone: Phone) -> Report:
     if picked_cp and lead and picked_cp not in lead:
         report.lines.append(f"the lead is not the CP {picked_cp} buddy picked ({lead}; screen saved: "
                             f"{phone.save(image, 'lead-not-buddy')})")
+    if gbl_android.shield_prompt_text(boxes):
+        no_shield = find_box(boxes, "not now", exact=True)
+        if no_shield is not None:
+            await phone.tap_box(no_shield, image)
+        _, image, boxes = await phone.settle(lambda _i, b: not gbl_android.shield_prompt_text(b), timeout=8)
     plate = header_cp(image, boxes) or plate_fallback(image, boxes)
     for below in RUN_BELOW_HEADER:
         await phone.tap([int(image.width * RUN_X), plate.center_y + int(image.width * below)], image)
@@ -2793,6 +3394,9 @@ async def battle_step(phone: Phone) -> Report:
 # so "Pinap Berry" can never take a Silver Pinap Berry with it.
 DISCARD_ITEMS = ("potion", "super potion", "hyper potion", "revive",
                  "razz berry", "nanab berry", "pinap berry")
+# A phone with Pokémon in gyms feeds these to its defenders instead (the "gym"
+# step), so the bag keeps them unless a full bag would otherwise stop gifts.
+GYM_BERRIES = ("razz berry", "nanab berry", "pinap berry")
 # The trash can sits above-right of an item's name (sample-receiver, 1316x2560: name
 # (234, 892), can (370, 556)).  Both offsets are in screen WIDTHS: the item
 # grid is three tiles across on every phone, so it scales with the width; in
@@ -2892,11 +3496,11 @@ def badge_count(image: Image.Image, label: OCRBox) -> int | None:
     return ranked[0][0]
 
 
-def discard_targets(boxes: Sequence[OCRBox]) -> list[tuple[str, OCRBox]]:
+def discard_targets(boxes: Sequence[OCRBox], keep: Sequence[str] = ()) -> list[tuple[str, OCRBox]]:
     found = []
     for box in boxes:
         name = gbl_vision.normalize(box.text)
-        if name in DISCARD_ITEMS:
+        if name in DISCARD_ITEMS and name not in keep:
             found.append((name, box))
     return found
 
@@ -3060,19 +3664,21 @@ async def open_items(phone: Phone) -> tuple[Image.Image, list[OCRBox]]:
     return image, boxes
 
 
-async def bag_step(phone: Phone) -> Report:
+async def bag_step(phone: Phone, keep_berries: bool = False) -> Report:
     report = Report("bag", True, "")
+    keep = GYM_BERRIES if keep_berries else ()
+    wanted = [item for item in DISCARD_ITEMS if item not in keep]
     image, boxes = await open_items(phone)
     before = bag_fill(boxes)
     done: set[str] = set()
     nudged: set[str] = set()
     last_screen = ""
-    for _ in range(BAG_SCROLLS + len(DISCARD_ITEMS)):
+    for _ in range(BAG_SCROLLS + len(wanted)):
         # A discard closes the item's tile and the grid slides up into the gap;
         # a frame from mid-slide put Nanab's trash can on Revive's (sample-android-b).
         image = await phone.still()
         boxes = await asyncio.to_thread(gbl_vision.recognize, image)
-        targets = [(name, box) for name, box in discard_targets(boxes) if name not in done]
+        targets = [(name, box) for name, box in discard_targets(boxes, keep) if name not in done]
         if targets:
             name, label = targets[0]
             count = item_count(boxes, label, image.width, image.height) or badge_count(image, label)
@@ -3096,7 +3702,7 @@ async def bag_step(phone: Phone) -> Report:
             report.lines.append(line)
             continue
         screen = text_of(boxes)
-        if screen == last_screen or len(done) == len(DISCARD_ITEMS):
+        if screen == last_screen or len(done) == len(wanted):
             break
         last_screen = screen
         await phone.swipe([image.width // 2, int(image.height * 0.78)],
@@ -3106,6 +3712,8 @@ async def bag_step(phone: Phone) -> Report:
     after = bag_fill(boxes)
     if not report.lines:
         report.lines.append("nothing to throw away")
+    if keep:
+        report.lines.append("berries kept for gym defenders")
     report.detail = f"bag {before} -> {after}; " + "; ".join(report.lines)
     await phone.go_home()
     return report
@@ -3140,7 +3748,12 @@ async def still_tab(phone: Phone, image: Image.Image, boxes: list[OCRBox]) -> tu
 
 
 async def walk_to_friends(phone: Phone) -> None:
-    image, boxes = await phone.tap_first(TRAINER_AVATAR, trainer_screen, "the trainer profile")
+    def ready(image, boxes):
+        if location_unavailable(boxes):
+            raise LocationUnavailable(f"{phone.name}: Pokémon GO reports a location error")
+        return trainer_screen(image, boxes)
+
+    image, boxes = await phone.tap_first(TRAINER_AVATAR, ready, "the trainer profile")
     if friends_list(image, boxes):
         return
     for _attempt in range(3):
@@ -3167,13 +3780,24 @@ def gifts_command(name: str) -> list[str]:
     return ["gift.py", "--local", "--all", "--gifts-only", "--devices", name]
 
 
+def research_command(name: str) -> list[str]:
+    # --no-sleep: the day goes on after it, and a locked iPhone cannot be woken.
+    return ["research.py", "--local", "--devices", name, "--claim-all", "--no-sleep"]
+
+
 def gbl_command(name: str) -> list[str]:
     return ["gbl_day.py", "--local", "--devices", name]
 
 
-async def launch(name: str, arguments: list[str]) -> int:
+def storage_clean_command(name: str) -> list[str]:
+    return ["storage_clean.py", "--devices", name]
+
+
+async def launch(name: str, arguments: list[str], *, hourly_goplus: bool = False) -> int:
     print(f"[{name}] starting: " + " ".join(arguments), flush=True)
     environment = {**os.environ, gift_android.CLEAR_BAG_ENV: "1"}
+    if hourly_goplus:
+        environment[goplus_schedule.WORKER_ENV] = name
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-u", *arguments, cwd=str(ROOT), env=environment)
     try:
@@ -3183,31 +3807,265 @@ async def launch(name: str, arguments: list[str]) -> int:
         raise
 
 
+# --- Gym defenders ----------------------------------------------------------------
+
+def berries_command(name: str) -> list[str]:
+    return ["scripts/berry.py", "--local", "--devices", name]
+
+
+# "Golden" / "Silver" read as their own box would leave a bare "razz berry" /
+# "pinap berry" beside it: such a label is the premium berry, not a cheap one.
+PREMIUM_PREFIXES = ("golden", "silver")
+
+
+def cheap_berry_labels(boxes: Sequence[OCRBox]) -> list[str]:
+    """The Razz, Nanab and Pinap tiles on an Item Bag screen; never Golden or Silver."""
+    found = []
+    for box in boxes:
+        name = gbl_vision.normalize(box.text)
+        if name not in GYM_BERRIES:
+            continue
+        premium = any(
+            gbl_vision.normalize(other.text) in PREMIUM_PREFIXES
+            and abs(other.center_y - box.center_y) <= max(box.height, other.height)
+            and other.center_x < box.center_x
+            for other in boxes if other is not box)
+        if not premium:
+            found.append(name)
+    return found
+
+
+async def gym_berries_in_bag(phone: Phone) -> list[str]:
+    """Walk the whole Item Bag and name the cheap berries in it (user, 4 Dec).
+
+    The gyms are fed only Razz, Nanab or Pinap. With nothing but Golden Razz
+    and Silver Pinap left, opening a gym only risks spending one: the moto
+    fed a Golden Razz on its way out of a gym on 4 Dec 2026 with no cheap
+    berry in the bag.
+    """
+    image, boxes = await open_items(phone)
+    seen: set[str] = set()
+    last_screen = ""
+    for _ in range(BAG_SCROLLS):
+        seen.update(cheap_berry_labels(boxes))
+        screen = text_of(boxes)
+        if seen or screen == last_screen:
+            break
+        last_screen = screen
+        await phone.swipe([image.width // 2, int(image.height * 0.78)],
+                          [image.width // 2, int(image.height * 0.38)], image, 0.6, scroll=True)
+        await asyncio.sleep(1.5)
+        image = await phone.still()
+        boxes = await asyncio.to_thread(gbl_vision.recognize, image)
+    await phone.go_home()
+    return [berry for berry in GYM_BERRIES if berry in seen]
+
+
+async def feed_gym_defenders(spec: pokemon_fleet.DeviceSpec, args: argparse.Namespace,
+                             step: Callable[..., Awaitable[bool]], reports: list[Report]) -> bool:
+    """Feed every gym holding this phone's Pokémon. True when it has any.
+
+    Each gym is opened from the TODAY tab under the phone lock, then the berry
+    worker (its own process and lock, like gift.py) feeds the defenders from
+    whichever one is on screen and stops before Golden Razz or Silver Pinap.
+    """
+    from . import gym_feed
+
+    name = spec.name
+    try:
+        berries = spec.operation("berries")
+    except pokemon_fleet.FleetError:
+        berries = {"calibrated": False}
+    if berries.get("calibrated") is False:
+        reports.append(Report("gym", True, "berry feeding is not calibrated on this phone; skipped"))
+        return False
+    stock: list[str] = []
+
+    async def check_bag(phone: Phone) -> None:
+        stock[:] = await gym_berries_in_bag(phone)
+
+    if not await step("gym berries", check_bag):
+        # An unread bag is not a licence to open gyms with Golden Razz in hand.
+        print(f"[{name}] gym skipped: the Item Bag could not be checked for cheap berries", flush=True)
+        return False
+    if not stock:
+        detail = "skipped: no Razz, Nanab or Pinap in the Item Bag (Golden Razz and Silver Pinap are never fed)"
+        reports.append(Report("gym", True, detail))
+        print(f"[{name}] gym {detail}", flush=True)
+        return False
+    print(f"[{name}] gym: the Item Bag holds {', '.join(stock)}", flush=True)
+    found: list = []
+
+    async def look(phone: Phone) -> None:
+        found[:] = await gym_feed.survey(phone)
+        await phone.go_home()
+
+    if not await step("gym", look):
+        return False
+    if not found:
+        reports.append(Report("gym", True, "no Pokémon in gyms; the bag step discards berries"))
+        print(f"[{name}] gym done: no Pokémon in gyms", flush=True)
+        return False
+    print(f"[{name}] gym: Pokémon in {len(found)} gym(s): {', '.join(t.name for t in found)}", flush=True)
+    fed, problems, skipped = [], [], []
+    for index in range(len(found)):
+        opened: list = []
+
+        async def open_one(phone: Phone, index: int = index) -> None:
+            gym = await gym_feed.open_gym(phone, index)
+            if gym is not None:
+                opened.append(gym)
+
+        if not await step(f"gym {index + 1}", open_one) or not opened:
+            problems.append(f"gym {index + 1} did not open")
+            continue
+        gym = opened[0]
+        if gym.raid_held:
+            # Not a failure: the game refuses berries until the raid ends.
+            skipped.append(f"gym {index + 1} ({gym.name}) has a raid")
+            print(f"[{name}] gym {index + 1} ({gym.name}): a raid holds the gym; no feeding until it ends", flush=True)
+        else:
+            code = await launch(name, berries_command(name))
+            (fed if code == 0 else problems).append(
+                f"gym {index + 1} ({gym.name})" + ("" if code == 0 else f": berry worker exited {code}"))
+
+        async def leave(phone: Phone) -> None:
+            await gym_feed.leave_gym(phone)
+
+        if not await step(f"gym {index + 1} exit", leave):
+            problems.append("could not leave the gym safely; stopping gym feeding")
+            break
+        if gym.raid_held or index + 1 == len(found):
+            continue
+        # The berry worker stops at the Golden Razz, but the next gym would still be
+        # opened with only Golden Razz and Silver Pinap left (ph-1, 5 Dec: gym 1 used
+        # the last Nanab and Pinap, gym 2 was opened anyway).
+        if not await step("gym berries", check_bag) or not stock:
+            left = len(found) - index - 1
+            skipped.append(f"{left} more gym(s): no Razz, Nanab or Pinap left")
+            print(f"[{name}] gym: no cheap berries left; not opening the other {left} gym(s)", flush=True)
+            break
+    detail = f"fed {len(fed)} of {len(found)} gym(s)" + (f": {', '.join(fed)}" if fed else "")
+    if skipped:
+        detail += "; skipped " + "; ".join(skipped)
+    if problems:
+        detail += "; " + "; ".join(problems)
+    reports.append(Report("gym", not problems, detail))
+    print(f"[{name}] gym {'done' if not problems else 'PROBLEM'}: {detail}", flush=True)
+    return True
+
+
 # --- One phone, all steps -----------------------------------------------------------
 
 async def with_phone(spec: pokemon_fleet.DeviceSpec, args: argparse.Namespace,
-                     work: Callable[[Phone], Awaitable[Report | None]]) -> Report | None:
+                     work: Callable[[Phone], Awaitable[Report | None]], *,
+                     sleep_after: bool = False) -> Report | None:
     """Hold the phone's lock and an open connection for one stretch of work."""
+    from . import display_sleep
+    display_sleep.clear_sleep_retry(spec)
     with pokemon_fleet.acquire_device_locks([spec]):
-        target = await home.open_target(spec.name)
+        target = None
         try:
+            target = await home.open_target(spec.name)
+            # A crashed gift/trade worker can leave Android's pointer-location
+            # overlay on; its debug header then reads as the buddy's nickname
+            # (moto-g, 21 Dec 2026). Starter does not use the overlay.
+            if spec.platform == "android" and callable(getattr(target, "_adb", None)):
+                try:
+                    await asyncio.to_thread(
+                        target._adb, "shell", "settings", "put", "system", "pointer_location", "0")
+                except Exception:
+                    pass
+                # A phone whose screen times out mid-step strands the run
+                # behind its own lock screen: the panel goes dark, the keyguard
+                # comes up, and every screen read is the lock screen instead of
+                # the game -- "Pokemon GO is not in front" for a whole
+                # afternoon (the razr, 21 Dec 2026, a 60 s timeout and a lock
+                # that `wm dismiss-keyguard` will not lift). The screen is held
+                # on while the run works; the starter switches it off at the
+                # end, and the sleep key still works with this on.
+                try:
+                    for command in display_sleep.screen_timeout_commands(display_sleep.WORK_TIMEOUT_MS):
+                        await asyncio.to_thread(target._adb, "shell", *command)
+                except Exception:
+                    pass
             relaunch = getattr(getattr(target, "device", None), "relaunch_if_dead", None)
             if spec.platform == "ios" and asyncio.iscoroutinefunction(relaunch):
                 await relaunch()
             return await work(Phone(spec.name, target, args.shots, args.dry_run))
         finally:
-            await target.close()
+            # Android can be put back to sleep even if setup failed after waking it.
+            # iOS needs the existing session to lock the screen.
+            sleep = sleep_after and (target is not None or spec.platform == "android")
+            try:
+                if sleep:
+                    await asyncio.to_thread(display_sleep.release_awake, spec)
+                if sleep and await asyncio.to_thread(display_sleep.screen_on, spec) is not False:
+                    await display_sleep.lock_display(spec, target)
+            finally:
+                if target is not None:
+                    await target.close()
+            if sleep:
+                await display_sleep.wait_until_off(spec)
+                print(f"[{spec.name}] display: verified screen off", flush=True)
+
+
+async def connect_goplus(spec: pokemon_fleet.DeviceSpec, phone: Phone, timeout: float) -> Report:
+    from . import goplus_android, goplus_ios
+
+    try:
+        if spec.platform == "ios":
+            detail = await goplus_ios.reconnect(phone, timeout=timeout)
+        else:
+            devices = await screen_router.attached_androids([spec])
+            device = devices.get(spec.identifier)
+            if device is None:
+                raise StepFailed("Android phone disconnected")
+            detail = await goplus_android.reconnect(phone, device, timeout=timeout)
+    except Exception:
+        if not goplus_schedule.seconds_left(spec.name):
+            goplus_schedule.record_failure(spec.name)
+        raise
+    goplus_schedule.clear_failures(spec.name)
+    delay = (goplus_schedule.CONNECTED_RECHECK_SECONDS if detail.startswith("already connected")
+             else goplus_schedule.HOLD_SECONDS)
+    if delay == goplus_schedule.HOLD_SECONDS or not goplus_schedule.seconds_left(spec.name):
+        goplus_schedule.record(spec.name, delay)
+    return Report("goplus", True, detail)
+
+
+async def reconnect_if_due(spec: pokemon_fleet.DeviceSpec, args: argparse.Namespace, phone: Phone) -> None:
+    if not getattr(args, "hourly_goplus", False) or goplus_schedule.seconds_left(spec.name):
+        return
+    phone.say("GO Plus reconnect due")
+    try:
+        report = await connect_goplus(spec, phone, args.goplus_timeout)
+    except Exception as exc:
+        phone.say(f"GO Plus reconnect failed: {exc}")
+    else:
+        phone.say(f"GO Plus: {report.detail}")
 
 
 async def run_phone(spec: pokemon_fleet.DeviceSpec, args: argparse.Namespace,
                     phase: set[str] | None = None) -> list[Report]:
     name = spec.name
-    wanted = [step for step in args.steps if phase is None or step in phase]
+    # A phase may hold steps from earlier in the day (a phone catching up
+    # on a session's missed phase), so order by the day, not args.steps.
+    wanted = [step for step in STEPS if step in (args.steps if phase is None else phase)]
     reports: list[Report] = []
 
-    async def step(label: str, work: Callable[[Phone], Awaitable[Report | None]]) -> bool:
+    async def step(label: str, work: Callable[[Phone], Awaitable[Report | None]], *,
+                   sleep_after: bool = False) -> bool:
+        async def run_work(phone: Phone) -> Report | None:
+            await reconnect_if_due(spec, args, phone)
+            return await work(phone)
+
         try:
-            report = await with_phone(spec, args, work)
+            task = run_work if getattr(args, "hourly_goplus", False) and label != "goplus" else work
+            if sleep_after:
+                report = await with_phone(spec, args, task, sleep_after=True)
+            else:
+                report = await with_phone(spec, args, task)
         except (StepFailed, home.HomeRecoveryError, pokemon_fleet.FleetError) as exc:
             report = Report(label, False, str(exc))
         except Exception as exc:  # one phone's surprise must not stop the others
@@ -3219,14 +4077,27 @@ async def run_phone(spec: pokemon_fleet.DeviceSpec, args: argparse.Namespace,
             return report.ok
         return True
 
+    if "goplus" in wanted and not args.dry_run:
+        async def connect_plus(phone: Phone) -> Report:
+            return await connect_goplus(spec, phone, args.goplus_timeout)
+
+        await step("goplus", connect_plus, sleep_after=getattr(args, "goplus_sleep", False))
     if "buddy" in wanted:
         await step("buddy", lambda phone: buddy_step(phone, args.berries))
     if "battle" in wanted and not args.dry_run:
         await step("battle", battle_step)
     if "mega" in wanted:
         await step("mega", lambda phone: mega_step(phone, args.tag))
+    in_gyms = False
+    if "gym" in wanted and not args.dry_run:
+        in_gyms = await feed_gym_defenders(spec, args, step, reports)
     if "bag" in wanted:
-        await step("bag", bag_step)
+        await step("bag", lambda phone: bag_step(phone, keep_berries=in_gyms))
+    if "research" in wanted and not args.dry_run:
+        # After the bag is cleared: a full Item Bag refuses item rewards.
+        code = await launch(name, research_command(name))
+        reports.append(Report("research", code == 0, f"research.py exited {code}"))
+        print(f"[{name}] research {'done' if code == 0 else 'PROBLEM'}: {reports[-1].detail}", flush=True)
     if "gifts" in wanted and not args.dry_run:
         async def to_friends(phone: Phone) -> None:
             await walk_to_friends(phone)
@@ -3237,6 +4108,8 @@ async def run_phone(spec: pokemon_fleet.DeviceSpec, args: argparse.Namespace,
             marker.unlink(missing_ok=True)
             if not await step("walk to friends", to_friends):
                 break
+            # The walk checks GO Plus before the batch. A reconnect check in
+            # the gift worker restarts the sweep and resets its five idle turns.
             code = await launch(name, gifts_command(name))
             if not marker.exists():
                 reports.append(Report("gifts", code == 0, f"gift.py exited {code}"))
@@ -3244,8 +4117,16 @@ async def run_phone(spec: pokemon_fleet.DeviceSpec, args: argparse.Namespace,
             marker.unlink(missing_ok=True)
             print(f"[{name}] gifts stopped on a full Item Bag; clearing it (round {round_})", flush=True)
             before = len(reports)
-            await step("bag", bag_step)
+            await step("bag", lambda phone: bag_step(phone, keep_berries=in_gyms))
             cleared = reports[before:] if len(reports) > before else []
+            if (in_gyms and cleared and all(report.ok for report in cleared)
+                    and not any("discarded" in line for report in cleared for line in report.lines)):
+                # The defenders are fed and berries alone fill the bag: discard
+                # them rather than stop opening gifts.
+                print(f"[{name}] the bag is still full after feeding the gyms; discarding berries", flush=True)
+                before = len(reports)
+                await step("bag", bag_step)
+                cleared = reports[before:] if len(reports) > before else []
             if cleared and not all(report.ok for report in cleared):
                 reports.append(Report("gifts", False, "the Item Bag is full and clearing it failed"))
                 break
@@ -3265,28 +4146,36 @@ async def run_phone(spec: pokemon_fleet.DeviceSpec, args: argparse.Namespace,
             detail = "skipped: the daily battle cap was already reached today"
             print(f"[{name}] gbl {detail}", flush=True)
             reports.append(Report("gbl", True, detail))
-        elif await step("walk to map", to_map):
-            code = await launch(name, gbl_command(name))
+        else:
+            if not await step("walk to map", to_map):
+                # A failed walk is not a finished GBL day: the OnePlus's game
+                # sat on its loading screen (21 Dec 2026) and no leg ever ran.
+                # Launch GBL anyway so its own recovery/restart can play the
+                # day; the display still sleeps afterwards if it does not.
+                print(f"[{name}] gbl: could not reach the map first; "
+                      "launching GBL so its worker can recover the phone", flush=True)
+            # A full Pokémon storage stops GBL reward encounters (OnePlus,
+            # 17 Dec: 322/325). Free room first on donors; the receiver is
+            # never auto-cleaned (storage_autoclean checks).
+            code = await launch(name, storage_clean_command(name))
+            if code != 0:
+                reports.append(Report("storage", False, f"storage auto-clean exited {code}"))
+            reward = gbl_day.reward_marker(name)
+            reward.unlink(missing_ok=True)
+            if getattr(args, "hourly_goplus", False):
+                code = await launch(name, gbl_command(name), hourly_goplus=True)
+            else:
+                code = await launch(name, gbl_command(name))
             reports.append(Report("gbl", code == 0, f"gbl_day.py exited {code}"))
+            if reward.exists():
+                detail = ("a set reward would not stay in the ball; catch it by hand "
+                          "from the GBL card -- leaving the screen on")
+                reports.append(Report(REWARD_WAITING_STEP, False, detail))
+                print(f"[{name}] {REWARD_WAITING_STEP}: {detail}", flush=True)
     # A second round with the buddy once the day's battles are done: berry,
     # play, snapshot (user, 5 Nov).
     if "buddy-again" in wanted:
         await step("buddy-again", lambda phone: buddy_step(phone, args.berries))
-    if "goplus" in wanted and not args.dry_run:
-        from . import goplus_android, goplus_ios
-
-        async def connect_plus(phone: Phone) -> Report:
-            if spec.platform == "ios":
-                detail = await goplus_ios.reconnect(phone, timeout=args.goplus_timeout)
-            else:
-                devices = await screen_router.attached_androids([spec])
-                device = devices.get(spec.identifier)
-                if device is None:
-                    raise StepFailed("Android phone disconnected")
-                detail = await goplus_android.reconnect(phone, device, timeout=args.goplus_timeout)
-            return Report("goplus", True, detail)
-
-        await step("goplus", connect_plus)
     return reports
 
 
@@ -3444,31 +4333,190 @@ def phases(steps: Sequence[str], barriers: Sequence[str]) -> list[tuple[set[str]
 
 
 async def last_steps(spec, args, steps, sleep_after):
+    reports = []
     try:
-        reports = await run_phone(spec, args, steps) if steps else []
+        if steps:
+            reports = await run_phone(spec, args, steps)
     except Exception as exc:
         reports = [Report("final steps", False, f"{type(exc).__name__}: {exc}")]
-    if sleep_after and not args.dry_run:
-        from . import display_sleep
-        try:
-            await display_sleep.sleep_phone(spec)
-            reports.append(Report("display", True, "verified screen off"))
-        except Exception as exc:
-            reports.append(Report("display", False, str(exc)))
-        print(f"[{spec.name}] display: {reports[-1].detail}", flush=True)
+    finally:
+        # A phone waiting on a hand catch stays lit, or the request to catch it
+        # by hand is answered by a dark screen (the SE, 3 and 4 Dec).
+        waiting = any(report.step == REWARD_WAITING_STEP for report in reports)
+        if waiting and sleep_after and not args.dry_run:
+            reports.append(Report("display", True, "left on for the reward catch"))
+            print(f"[{spec.name}] display: {reports[-1].detail}", flush=True)
+        elif sleep_after and not args.dry_run:
+            from . import display_sleep
+            try:
+                await display_sleep.sleep_phone(spec)
+                reports.append(Report("display", True, "verified screen off"))
+            except Exception as exc:
+                detail = str(exc)
+                try:
+                    queued = display_sleep.queue_sleep_retry(spec, detail)
+                except Exception:
+                    queued = False
+                if queued:
+                    detail += " (sleep retry queued until the phone reconnects)"
+                reports.append(Report("display", False, detail))
+            print(f"[{spec.name}] display: {reports[-1].detail}", flush=True)
     return reports
+
+
+# Phones plugged in after a run began join that run instead of waiting for the
+# next one (user, 18 Dec: three of five phones came up on the hub minutes
+# after starter.py had already picked the razr and the SE).
+LATE_JOIN_POLL_SECONDS = 20.0
+
+
+def _starter_state() -> Path:
+    return config_paths.state_dir() / "starter"
+
+
+def join_dir() -> Path:
+    """Names dropped here by `starter.py --join` for the running starter to take in."""
+    return _starter_state() / "join"
+
+
+def running_dir() -> Path:
+    """One file per live starter run that takes in late phones, named by its process id."""
+    return _starter_state() / "running"
+
+
+def session_file(session: str) -> Path:
+    return _starter_state() / "sessions" / f"{session}.json"
+
+
+def session_phones(session: str | None) -> set[str]:
+    """The phones on this computer that earlier phases of this day's session ran."""
+    if not session:
+        return set()
+    import json
+    try:
+        return set(json.loads(session_file(session).read_text()))
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def record_session_phones(session: str | None, names: Iterable[str]) -> None:
+    if not session:
+        return
+    import json
+    path = session_file(session)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cutoff = time.time() - 3 * 86400
+    for old in path.parent.glob("*.json"):
+        try:
+            if old.stat().st_mtime < cutoff:
+                old.unlink()
+        except OSError:
+            pass
+    merged = sorted(session_phones(session) | set(names))
+    temporary = path.with_suffix(f".{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(merged))
+    temporary.replace(path)
+
+
+def catch_up_steps(args: argparse.Namespace) -> list[str]:
+    """The day's earlier phone steps, before this phase: a phone new to the session runs them first."""
+    day = list(getattr(args, "day_steps", None) or args.steps)
+    if not args.steps or args.steps[0] not in day:
+        return []
+    return [step for step in day[:day.index(args.steps[0])] if step not in PAIR_STEPS]
+
+
+def requested_joins() -> set[str]:
+    try:
+        return {path.name for path in join_dir().iterdir() if not path.name.startswith(".")}
+    except OSError:
+        return set()
+
+
+def clear_join(name: str) -> None:
+    (join_dir() / name).unlink(missing_ok=True)
+
+
+def live_runs() -> list[int]:
+    """Process ids of starter runs on this computer that take in late phones."""
+    alive = []
+    try:
+        entries = list(running_dir().iterdir())
+    except OSError:
+        return alive
+    for entry in entries:
+        try:
+            pid = int(entry.name)
+            os.kill(pid, 0)
+        except (ValueError, ProcessLookupError):
+            entry.unlink(missing_ok=True)
+            continue
+        except PermissionError:
+            pass
+        alive.append(pid)
+    return sorted(alive)
+
+
+def request_join(names: Sequence[str]) -> int:
+    """`starter.py --join NAME...`: hand these phones to the starter already running here."""
+    fleet = pokemon_fleet.load_fleet(config_paths.default_config("pokemon-fleet.yaml"))
+    unknown = [name for name in names if name not in fleet.devices]
+    if unknown:
+        print(f"Not fleet phones: {', '.join(unknown)} (known: {', '.join(sorted(fleet.devices))})")
+        return 2
+    runs = live_runs()
+    if not runs:
+        print("No starter is running on this computer to join; start one with: python starter.py")
+        return 1
+    join_dir().mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (join_dir() / name).write_text(str(time.time()))
+    print(f"Asked the running starter (pid {', '.join(map(str, runs))}) to take in: {', '.join(names)}. "
+          f"It checks every {LATE_JOIN_POLL_SECONDS:.0f}s; a phone joins once it is attached.", flush=True)
+    return 0
+
+
+async def attached_identifiers(specs: Sequence[pokemon_fleet.DeviceSpec]) -> set[str]:
+    """Which of these phones are attached now, read quietly (no per-poll adb chatter)."""
+    found: set[str] = set()
+    if any(spec.platform == "android" for spec in specs):
+        try:
+            found |= {serial for serial, state in (await screen_router.adb_states()).items()
+                      if state == "device"}
+        except Exception:
+            pass
+    if any(spec.platform == "ios" for spec in specs):
+        found |= await asyncio.to_thread(pokemon_fleet.ios_connected_udids)
+    return found
 
 
 async def run(args: argparse.Namespace, *, sleep_after: bool = True, local_only: bool = False) -> int:
     args.local_only = local_only
     goplus_only = args.steps == ["goplus"]
-    effective_sleep = sleep_after and not getattr(args, "no_sleep", False) and not goplus_only
+    if goplus_only:
+        # A Go Plus reconnect holds every phone in the fleet while it runs, and
+        # Ender's trades wait on it each hour. An iPhone whose WebDriverAgent
+        # will not start gets one launch, not the 30-minute owner wait that
+        # held ph-1's trades back behind the SE (26 Nov).
+        from . import ios_wda_cleanup
+        ios_wda_cleanup.OWNER_WAIT_LIMIT_SECONDS = min(
+            ios_wda_cleanup.OWNER_WAIT_LIMIT_SECONDS, GOPLUS_IOS_WAIT)
+    args.hourly_goplus = not (
+        args.plan or args.dry_run or args.no_hourly_goplus or "goplus" in args.skip
+    ) and not goplus_only
+    effective_sleep = sleep_after and not getattr(args, "no_sleep", False)
+    args.goplus_sleep = goplus_only and effective_sleep
     fleet = pokemon_fleet.load_fleet(config_paths.default_config("pokemon-fleet.yaml"))
     wanted = set(args.devices or [])
     specs = [spec for spec in fleet.devices.values() if spec.enabled and (not wanted or spec.name in wanted)]
     androids = await screen_router.attached_androids(specs)
     iphones = pokemon_fleet.ios_connected_udids()
     here = [spec for spec in specs if spec.identifier in (androids if spec.platform == "android" else iphones)]
+    missing = wanted - {spec.name for spec in here}
+    if goplus_only:
+        for name in sorted(missing):
+            print(f"[{name}] not available on this computer", flush=True)
+    args.late_join = not (args.plan or args.dry_run or goplus_only or args.no_late_join)
     if not here:
         print("No fleet phone is attached to this computer")
         return int(bool(wanted) and not args.allow_empty)
@@ -3489,7 +4537,7 @@ async def run(args: argparse.Namespace, *, sleep_after: bool = True, local_only:
                     print(f"[{spec.name}]   gbl: skipped, today's battle cap is already reached")
                 else:
                     print(f"[{spec.name}]   then " + " ".join(gbl_command(spec.name)))
-        return 0
+        return int(goplus_only and bool(missing) and not args.allow_empty)
     if not args.dry_run and not goplus_only:
         # Once at the start of the day: sample-receiver's low-memory killer took the game
         # mid-catch on 16 Nov 2026.  See android_memory.
@@ -3501,7 +4549,7 @@ async def run(args: argparse.Namespace, *, sleep_after: bool = True, local_only:
         available = []
         reservations = {}
         for spec in here:
-            if spec.platform == "ios":
+            if spec.platform == "ios" and starter_ios_session.directory(spec.identifier) is None:
                 reservation = ExitStack()
                 try:
                     reservation.enter_context(starter_ios_session.reserve(spec))
@@ -3511,11 +4559,86 @@ async def run(args: argparse.Namespace, *, sleep_after: bool = True, local_only:
                 reservations[spec.name] = reservation
                 cleanup.callback(reservation.close)
             available.append(spec)
-        code = await run_steps(available, args, effective_sleep, reservations) if available else 1
-        return code or int(len(available) != len(here))
+        catch_up: dict[str, set[str]] = {}
+        session = getattr(args, "session", None)
+        if available and args.late_join and session:
+            earlier = set(catch_up_steps(args))
+            seen = session_phones(session)
+            for spec in available:
+                if earlier and spec.name not in seen:
+                    catch_up[spec.name] = earlier
+                    print(f"[{spec.name}] missed this session's earlier phase; running "
+                          f"{' -> '.join(s for s in STEPS if s in earlier)} first", flush=True)
+            record_session_phones(session, [spec.name for spec in available])
+        if not available:
+            return 1
+        context = {
+            # Every phone this run has seen, busy ones included: a phone that
+            # sat out because another command held it is not taken later.
+            "known": {spec.name for spec in here},
+            "scope": [spec for spec in specs if not wanted or spec.name in wanted],
+            "fleet": [spec for spec in fleet.devices.values() if spec.enabled],
+            "cleanup": cleanup,
+        }
+        code = await run_steps(available, args, effective_sleep and not goplus_only, reservations,
+                               catch_up=catch_up, late=context if args.late_join else None)
+        return code or int(len(available) != len(here) or (goplus_only and bool(missing) and not args.allow_empty))
 
 
-async def run_steps(here, args, sleep_after, reservations):
+async def watch_for_late_phones(args, late, reservations, start, stop: asyncio.Event) -> None:
+    """Every LATE_JOIN_POLL_SECONDS, start any in-scope or --join-requested phone newly attached."""
+    known: set[str] = late["known"]
+    marker = running_dir() / str(os.getpid())
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(" ".join(args.steps))
+    told: set[str] = set()
+    try:
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), LATE_JOIN_POLL_SECONDS)
+                break
+            except asyncio.TimeoutError:
+                pass
+            joins = requested_joins()
+            for name in joins & known:
+                clear_join(name)
+                if name not in told:
+                    told.add(name)
+                    print(f"[{name}] already in this starter run", flush=True)
+            scope = {spec.name for spec in late["scope"]}
+            candidates = [spec for spec in late["fleet"]
+                          if spec.name not in known and (spec.name in scope or spec.name in joins)]
+            if not candidates:
+                continue
+            try:
+                attached = await attached_identifiers(candidates)
+            except Exception as exc:
+                print(f"[starter] could not look for newly attached phones: {exc}", flush=True)
+                continue
+            for spec in candidates:
+                if spec.identifier not in attached:
+                    continue
+                if spec.platform == "ios" and starter_ios_session.directory(spec.identifier) is None:
+                    reservation = ExitStack()
+                    try:
+                        reservation.enter_context(starter_ios_session.reserve(spec))
+                    except pokemon_fleet.FleetError as exc:
+                        if spec.name not in told:
+                            told.add(spec.name)
+                            print(f"[{spec.name}] plugged in, but starter could not reserve it yet: {exc}",
+                                  flush=True)
+                        continue
+                    reservations[spec.name] = reservation
+                    late["cleanup"].callback(reservation.close)
+                known.add(spec.name)
+                clear_join(spec.name)
+                await start(spec)
+    finally:
+        marker.unlink(missing_ok=True)
+
+
+async def run_steps(here, args, sleep_after, reservations, *, catch_up=None, late=None):
+    catch_up = catch_up or {}
     async def finish(spec, steps):
         reports = await last_steps(spec, args, steps, sleep_after)
         reservation = reservations.get(spec.name)
@@ -3530,24 +4653,63 @@ async def run_steps(here, args, sleep_after, reservations):
     # at a barrier left sample-android-a idle on a friend profile while sample-receiver still
     # gifted (7 Nov).
     results: list[list[Report]] = [[] for _ in here]
-    for alone, pair_step in phases(args.steps, pair_steps(here, args)):
-        if alone or pair_step is None:
-            work = (finish(spec, alone) if pair_step is None
-                    else run_phone(spec, args, alone) for spec in here)
-            more = await asyncio.gather(*work, return_exceptions=True)
-            for reports, extra in zip(results, more):
-                if isinstance(extra, Exception):
-                    reports.append(Report("starter steps", False, str(extra)))
-                elif isinstance(extra, BaseException):
-                    raise extra
-                else:
-                    reports.extend(extra)
-        if pair_step is None:
-            continue
-        pair_report = await (special_here(here, args) if pair_step == "special" else trade_here(here, args))
-        if pair_report is not None:
-            for reports in results:
-                reports.append(pair_report)
+    joined: list[tuple[pokemon_fleet.DeviceSpec, asyncio.Task]] = []
+    stop = asyncio.Event()
+
+    async def start_late(spec):
+        # A late phone runs the session's missed steps and this run's own
+        # phone steps; the pair steps were already arranged without it.
+        steps = set(catch_up_steps(args)) | {step for step in args.steps if step not in PAIR_STEPS}
+        order = [step for step in STEPS if step in steps]
+        print(f"[{spec.name}] plugged in after the run began; joining it: {' -> '.join(order)}", flush=True)
+        record_session_phones(getattr(args, "session", None), [spec.name])
+        if spec.platform == "android":
+            from . import android_memory
+            try:
+                await asyncio.to_thread(android_memory.free_named, [spec.name])
+            except Exception as exc:
+                print(f"[{spec.name}] could not free memory first: {exc}", flush=True)
+        joined.append((spec, asyncio.create_task(finish(spec, steps))))
+
+    watcher = (asyncio.create_task(watch_for_late_phones(args, late, reservations, start_late, stop))
+               if late is not None else None)
+    first = True
+    try:
+        for alone, pair_step in phases(args.steps, pair_steps(here, args)):
+            sets = [alone | catch_up.get(spec.name, set()) if first else alone for spec in here]
+            first = False
+            if any(sets) or pair_step is None:
+                work = (finish(spec, steps) if pair_step is None
+                        else run_phone(spec, args, steps) for spec, steps in zip(here, sets))
+                more = await asyncio.gather(*work, return_exceptions=True)
+                for reports, extra in zip(results, more):
+                    if isinstance(extra, Exception):
+                        reports.append(Report("starter steps", False, str(extra)))
+                    elif isinstance(extra, BaseException):
+                        raise extra
+                    else:
+                        reports.extend(extra)
+            if pair_step is None:
+                continue
+            pair_report = await (special_here(here, args) if pair_step == "special" else trade_here(here, args))
+            if pair_report is not None:
+                for reports in results:
+                    reports.append(pair_report)
+    finally:
+        stop.set()
+        if watcher is not None:
+            try:
+                await watcher
+            except Exception as exc:
+                print(f"[starter] stopped looking for newly attached phones: {exc}", flush=True)
+    here = list(here)
+    for spec, task in joined:
+        try:
+            reports = await task
+        except Exception as exc:
+            reports = [Report("starter steps", False, str(exc))]
+        here.append(spec)
+        results.append(reports)
     print("\nSummary", flush=True)
     failed = False
     for spec, reports in zip(here, results):
@@ -3560,7 +4722,17 @@ async def run_steps(here, args, sleep_after, reservations):
 def parse_args(arguments: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--devices", nargs="+", help="all or these fleet device names")
+    parser.add_argument("--no-hourly-goplus", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--allow-empty", action="store_true", help=argparse.SUPPRESS)
+    # starter.py hands each phase its session and the whole day's steps, so a
+    # phone new to a later phase runs the earlier phase's steps first.
+    parser.add_argument("--session", help=argparse.SUPPRESS)
+    parser.add_argument("--day-steps", nargs="+", choices=STEPS, help=argparse.SUPPRESS)
+    parser.add_argument("--join", nargs="+", metavar="NAME",
+                        help="hand these phones to the starter already running on this computer, then exit "
+                             "(phones in a running starter's scope join on their own when plugged in)")
+    parser.add_argument("--no-late-join", action="store_true",
+                        help="do not take in phones plugged in after the run began")
     parser.add_argument("--skip", nargs="+", choices=STEPS, default=[], help="steps to leave out")
     parser.add_argument("--only", nargs="+", choices=STEPS, help="run just these steps")
     parser.add_argument("--tag", default="mega", help="the Pokemon tag to Mega Evolve from (default: mega)")
@@ -3597,13 +4769,99 @@ def parse_args(arguments: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error(f"--berries must be 0 to {MAX_BERRIES}")
     if not args.goplus_timeout >= 1:
         parser.error("--goplus-timeout must be at least one second")
-    # Go Plus runs on its own hourly schedule. Trading remains opt-in.
-    chosen = args.only or [step for step in STEPS if step != "goplus" and (step != "trade" or args.trade)]
+    # Trading is opt-in; the Go Plus reconnect starts every session.
+    chosen = args.only or [step for step in STEPS if step != "trade" or args.trade]
     args.steps = [step for step in STEPS if step in chosen and step not in args.skip]
     if not args.steps:
         parser.error("no steps left to run")
     args.shots = (args.shots or config_paths.state_dir() / "starter").expanduser()
     return args
+
+
+# The game drops the Go Plus exactly one hour after it connects (reason=22 in
+# dumpsys bluetooth_manager).  A session that runs longer reconnects itself at
+# the hour: priority_trade pauses its trades for it (user, 26 Nov: "it should
+# automatically reconnect when the hour limit has hit").
+GOPLUS_HOLD = goplus_schedule.HOLD_SECONDS
+# How long a Go Plus-only session waits for an iPhone's WebDriverAgent.
+GOPLUS_IOS_WAIT = 90.0
+_goplus_session: dict | None = None
+
+
+def goplus_session() -> dict | None:
+    """This process's last session Go Plus reconnect: label, local and monotonic time."""
+    return _goplus_session
+
+
+def start_goplus_hour(label: str, *, local: bool) -> None:
+    """Start the hourly Go Plus clock without reconnecting now.
+
+    `ender.py --trades-only` skips the opening reconnect, which left its
+    trades with no hourly reconnect and no drop check at all (6 Dec 2026).
+    """
+    global _goplus_session
+    if _goplus_session is None:
+        _goplus_session = {"label": label, "local": local, "at": time.monotonic()}
+
+
+_GOPLUS_DROPPED = re.compile(r"\[([^\]\s]+)\] would press the Go Plus button")
+
+
+def goplus_dropped(names: Sequence[str], *, local: bool) -> list[str]:
+    """The Android phones among these whose game holds no accessory link now.
+
+    Read-only: each computer reads its phones' Bluetooth tables (goplus.py
+    --plan) and nothing is tapped. The Moto G's Go Plus dropped 5 min after
+    an hourly reconnect and stayed off for 58 min (6 Dec 2026, 17:01).
+    """
+    from . import fleet_entrypoint
+
+    wanted = set(names)
+    if not wanted:
+        return []
+    _statuses, lines = fleet_entrypoint.capture_all_machines("goplus.py", ["--plan"], only_local=local,
+                                                             timeout=90.0)
+    return sorted({match.group(1) for line in lines
+                   if (match := _GOPLUS_DROPPED.search(line)) and match.group(1) in wanted})
+
+
+def reconnect_goplus_first(label: str, *, local: bool, reason: str = "first",
+                           devices: Sequence[str] | None = None) -> int:
+    """Reconnect the Go Plus on every phone in scope before another session starts.
+
+    Ender and the trade commands call this first: the Go Plus is connected
+    whenever a session runs on the phones, and never on a timer of its own
+    (user, 26 Nov).  Displays stay on for the session that follows.  A failure is
+    printed and returned; the caller's session still runs.
+    """
+    from . import fleet_entrypoint
+
+    arguments = ["--only", "goplus", "--no-sleep", *(["--devices", *devices] if devices else [])]
+    global _goplus_session
+    print(f"[{label}] reconnecting the Pokemon GO Plus {reason}", flush=True)
+    try:
+        if local:
+            from . import ios_wda_cleanup
+            fleet_entrypoint.apply_local_environment()
+            # run() shortens the iPhone wait for this reconnect only; the
+            # session that follows in this process keeps the full owner wait.
+            owner_wait = ios_wda_cleanup.OWNER_WAIT_LIMIT_SECONDS
+            try:
+                code = main(arguments, local_only=True)
+            finally:
+                ios_wda_cleanup.OWNER_WAIT_LIMIT_SECONDS = owner_wait
+        else:
+            code = fleet_entrypoint.run_all_machines("starter.py", arguments)
+    except pokemon_fleet.FleetError as exc:
+        print(f"[{label}] Go Plus reconnect: {exc}", flush=True)
+        code = 1
+    if code:
+        print(f"[{label}] the Go Plus reconnect had problems; continuing", flush=True)
+    # The hour runs from the end of the reconnect, when the accessories joined.
+    # Reconnecting only the phones that dropped leaves the others' hour alone.
+    if not devices or _goplus_session is None:
+        _goplus_session = {"label": label, "local": local, "at": time.monotonic()}
+    return code
 
 
 def main(argv: Sequence[str] | None = None, *, sleep_after: bool = True, local_only: bool = False) -> int:

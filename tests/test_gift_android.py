@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from tests import support as _test_support
 
+import io
 import tempfile
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from unittest import mock
 
 from PIL import Image, ImageDraw
 
+from sources import gbl_vision
 from sources import gift_android as gift
 
 
@@ -127,16 +129,19 @@ class WalkHomeTests(unittest.IsolatedAsyncioTestCase):
     def device(self, keys=("CLOSE_BTN", "AVATAR_BTN", "FRIENDS_TAB_BTN",
                            "CAN_RECEIVE_GIFT_BTN", "GBL_MENU_BTN")):
         return SimpleNamespace(
-            label="test-phone", config={key: [16, 16] for key in keys}
+            label="test-phone", serial="TESTSERIAL", config={key: [16, 16] for key in keys}
         )
 
-    async def walk(self, device, screens):
+    async def walk(self, device, screens, foregrounds=None):
         """Runs the walk over a scripted sequence of screens, returning the taps."""
         taps: list[list[int]] = []
         # The walk reads the framebuffer itself and names it, so that the screen
         # it gives up on can be saved. One stand-in frame per scripted screen.
         frames = [None if screen is None else ("frame", screen) for screen in screens]
         with (
+            mock.patch.object(gift, "foreground_package", new=mock.AsyncMock(
+                return_value=gift.gbl_home_recovery.GAME_PACKAGE, side_effect=foregrounds
+            )),
             mock.patch.object(
                 gift, "screencap_raw", new=mock.AsyncMock(side_effect=frames)
             ),
@@ -245,10 +250,21 @@ class WalkHomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertEqual(taps, [device.config["AVATAR_BTN"]])
 
-    async def test_an_unreadable_screen_stands_the_guard_down(self) -> None:
+    async def test_an_unreadable_screen_stops_recovery(self) -> None:
         ok, taps = await self.walk(self.device(), [None])
+        self.assertFalse(ok)
+        self.assertEqual(taps, [])
+
+    async def test_restores_game_before_reading_a_displaced_screen(self) -> None:
+        with mock.patch.object(gift.gbl_home_recovery.AndroidTarget, "restore",
+                               new_callable=mock.AsyncMock) as restore:
+            ok, taps = await self.walk(
+                self.device(), [gift.FRIENDS_LIST],
+                ["com.android.chrome", gift.gbl_home_recovery.GAME_PACKAGE],
+            )
         self.assertTrue(ok)
         self.assertEqual(taps, [])
+        restore.assert_awaited_once()
 
     async def test_info_modal_closes_with_close_btn_preserving_friend_budget(self) -> None:
         device = self.device()
@@ -526,6 +542,10 @@ class SelectiveOpeningTests(unittest.IsolatedAsyncioTestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
+        # A plain OPEN postcard, not "OPEN AND STAMP".
+        stamp = mock.patch.object(gift, 'stamp_button', new=mock.AsyncMock(return_value=None))
+        stamp.start()
+        self.addCleanup(stamp.stop)
 
     def device(self):
         # A point of its own per step, so the taps can be read back by name.
@@ -635,6 +655,59 @@ class SelectiveOpeningTests(unittest.IsolatedAsyncioTestCase):
         # told what the first read off the list.
         self.assertTrue(sequence.await_args_list[0].kwargs['open_allowed'])
         self.assertFalse(sequence.await_args_list[1].kwargs['open_allowed'])
+
+
+class OpenAndStampTests(unittest.IsolatedAsyncioTestCase):
+    """moto-g, 4 Dec 2026: "OPEN AND STAMP" has to be held, not tapped."""
+
+    def device(self):
+        return SimpleNamespace(label='test-phone', shell=mock.AsyncMock(),
+                               config={'CLOSE_BTN': [10, 20]})
+
+    def ocr(self, *texts):
+        return [gbl_vision.OCRBox(text, 1.0, 400, 2000, 300, 60) for text in texts]
+
+    async def stamp(self, *reads):
+        device = self.device()
+        with (
+            mock.patch.object(gift, 'screencap_raw', new=mock.AsyncMock(return_value=FRAME)),
+            mock.patch.object(gift, 'frame_image', return_value=None),
+            mock.patch('sources.gbl_vision.recognize', side_effect=list(reads)),
+            mock.patch.object(gift, 'save_frame'),
+            mock.patch.object(gift, 'tap', new=mock.AsyncMock()) as tapped,
+            mock.patch.object(gift, 'wait', new=mock.AsyncMock()),
+        ):
+            handled = await gift.open_with_stamp(device)
+        return handled, device.shell, tapped
+
+    async def test_a_plain_open_is_left_to_the_tap(self):
+        handled, shell, tapped = await self.stamp(self.ocr('OPEN'))
+        self.assertFalse(handled)
+        shell.assert_not_awaited()
+        tapped.assert_not_awaited()
+
+    async def test_open_and_stamp_is_long_pressed_where_it_reads(self):
+        handled, shell, tapped = await self.stamp(self.ocr('OPEN AND STAMP'), self.ocr())
+        self.assertTrue(handled)
+        shell.assert_awaited_once_with('input swipe 550 2030 550 2030 3000')
+        tapped.assert_not_awaited()
+
+    async def test_a_split_label_still_reads_as_the_stamp_button(self):
+        handled, shell, _ = await self.stamp(self.ocr('OPEN', 'AND STAMP'), self.ocr())
+        self.assertTrue(handled)
+        shell.assert_awaited_once()
+
+    async def test_a_button_that_stays_up_is_held_longer_then_closed(self):
+        stuck = self.ocr('OPEN AND STAMP')
+        handled, shell, tapped = await self.stamp(stuck, stuck, stuck)
+        self.assertTrue(handled)
+        self.assertEqual([c.args[0].split()[-1] for c in shell.await_args_list], ['3000', '5000'])
+        tapped.assert_awaited_once_with(mock.ANY, [10, 20])
+
+    async def test_a_stamp_rally_card_is_not_the_button(self):
+        handled, shell, _ = await self.stamp(self.ocr('Stamp Rally', 'OPEN'))
+        self.assertFalse(handled)
+        shell.assert_not_awaited()
 
 
 class NextFriendTapTests(unittest.IsolatedAsyncioTestCase):
@@ -750,6 +823,31 @@ class AdbBinaryTests(unittest.IsolatedAsyncioTestCase):
                 await gift.setup()
         self.assertIn("tap blind", str(raised.exception))
 
+    async def test_unavailable_screen_read_retries_before_skipping_guard(self) -> None:
+        device = SimpleNamespace(serial="test-phone", label="test-phone")
+        png = io.BytesIO()
+        Image.new("RGBA", (1, 1), (0, 0, 0, 255)).save(png, format="PNG")
+        with (
+            mock.patch.object(gift.android_common, "capture_screen", return_value=None),
+            mock.patch.object(gift.android_common, "capture_screen_png",
+                              return_value=png.getvalue()) as capture,
+            mock.patch.object(gift.android_common, "PNG_ATTEMPTS", 1),
+            mock.patch.object(gift, "log"),
+        ):
+            frame = await gift.screencap_raw(device)
+        self.assertEqual(frame, (1, 1, 0, b"\x00\x00\x00\xff"))
+        capture.assert_called_once()
+
+    async def test_stopped_phone_reports_failure_after_healthy_phone_finishes(self) -> None:
+        interrupted = SimpleNamespace(label="interrupted", serial="ONE")
+        healthy = SimpleNamespace(label="healthy", serial="TWO")
+        with mock.patch.object(gift, "gift_process_one", new=mock.AsyncMock(
+            side_effect=[gift.AutoGifterError("Lost the friends list"), 1]
+        )) as workers:
+            with self.assertRaisesRegex(gift.AutoGifterError, "incomplete on interrupted"):
+                await gift.gift_process([interrupted, healthy], 1)
+        self.assertEqual(workers.await_count, 2)
+
 
 class BagFullPageTests(unittest.IsolatedAsyncioTestCase):
     """OPEN on a full bag, with "open for Stardust only" off: the sample-android-a sat
@@ -822,3 +920,39 @@ class CrashAndKeyboardTests(_ut.TestCase):
             self.assertEqual(choice.point, [600, 1005])
             pulled_up = gift_android.choose_friend_row(object(), {'NEXT_FRIEND_BTN': [600, 1300]})
             self.assertEqual(pulled_up.point, [600, 1300])
+
+
+class PairingDialogDismissalTests(_ut.IsolatedAsyncioTestCase):
+    async def test_send_button_available_dismisses_goplus_pairing_dialog_and_repolls(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from PIL import ImageDraw
+        from sources import gbl_vision, gift_android
+
+        w, h = 720, 1600
+        dim_img = Image.new("RGB", (w, h), (80, 80, 80))
+        ImageDraw.Draw(dim_img).rectangle([int(w * 0.08), int(h * 0.44), int(w * 0.92), int(h * 0.60)], fill=(255, 255, 255))
+        dim_frame = (w, h, 0, dim_img.convert("RGBA").tobytes())
+        lit_frame = (w, h, 0, bytes([30, 200, 120, 255]) * (w * h))
+        device = SimpleNamespace(label="moto-g", serial="FAKE-DEVICE-07", config={})
+        boxes = [
+            gbl_vision.OCRBox("Pair with Pokemon GO Plus?", 1.0, 88, 742, 360, 40),
+            gbl_vision.OCRBox("Cancel", 1.0, 442, 898, 80, 40),
+            gbl_vision.OCRBox("Pair", 1.0, 564, 896, 60, 40),
+        ]
+        frames = [dim_frame] * gift_android.SEND_POLL_READS + [lit_frame]
+        taps: list[list[int]] = []
+
+        async def fake_tap(_dev, point):
+            taps.append(list(point))
+
+        with mock.patch.object(gift_android, "screencap_raw", side_effect=frames), \
+                mock.patch.object(gbl_vision, "recognize", return_value=boxes), \
+                mock.patch.object(gift_android, "tap", side_effect=fake_tap), \
+                mock.patch.object(gift_android, "save_frame") as saved, \
+                mock.patch.object(gift_android.asyncio, "sleep", new=mock.AsyncMock()):
+            ok = await gift_android.send_button_available(device, [360, 1340])
+
+        self.assertTrue(ok)
+        self.assertEqual(taps, [[482, 918]])
+        saved.assert_not_called()

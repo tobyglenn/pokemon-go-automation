@@ -211,6 +211,52 @@ class SelectionTests(unittest.TestCase):
             (["ios-one"], ["SERIAL1"], True),
         )
 
+    def test_parse_args_accepts_repeated_and_space_separated_devices(self) -> None:
+        self.assertEqual(
+            catch_rewards.parse_args(["--devices", "a", "--devices", "b"]).devices,
+            ["a", "b"],
+        )
+        self.assertEqual(
+            catch_rewards.parse_args(["--devices", "a", "b"]).devices,
+            ["a", "b"],
+        )
+
+
+class EntrypointTests(unittest.TestCase):
+    def test_catch_fans_out_to_all_machines_by_default(self) -> None:
+        import catch
+
+        with patch.object(catch.fleet_entrypoint, "run_all_machines", return_value=0) as fanout, \
+                patch.object(catch.catch_rewards, "main") as local_main:
+            self.assertEqual(catch.main(["--dry-run"]), 0)
+        fanout.assert_called_once_with("catch.py", ["--dry-run", "--allow-empty"])
+        local_main.assert_not_called()
+
+    def test_catch_respects_local_flag_without_fanning_out(self) -> None:
+        import catch
+
+        with patch.object(catch.fleet_entrypoint, "run_all_machines") as fanout, \
+                patch.object(catch.fleet_entrypoint, "apply_local_environment") as apply_env, \
+                patch.object(catch.catch_rewards, "main", return_value=0) as local_main:
+            self.assertEqual(catch.main(["--local", "--dry-run"]), 0)
+        fanout.assert_not_called()
+        apply_env.assert_called_once()
+        local_main.assert_called_once_with(["--dry-run"])
+
+    def test_catch_with_explicit_devices_fans_out_without_allow_empty(self) -> None:
+        import catch
+
+        with patch.object(catch.fleet_entrypoint, "run_all_machines", return_value=0) as fanout:
+            self.assertEqual(catch.main(["--devices", "sample-android", "--dry-run"]), 0)
+        fanout.assert_called_once_with("catch.py", ["--devices", "sample-android", "--dry-run"])
+
+    def test_catch_with_allmachines_still_strips_flag_and_fans_out(self) -> None:
+        import catch
+
+        with patch.object(catch.fleet_entrypoint, "run_all_machines", return_value=0) as fanout:
+            self.assertEqual(catch.main(["--allmachines", "--dry-run"]), 0)
+        fanout.assert_called_once_with("catch.py", ["--dry-run", "--allow-empty"])
+
 
 class ModeTests(unittest.IsolatedAsyncioTestCase):
     """The screen picks the job; a screen that names none gets no touch."""
@@ -335,6 +381,7 @@ class AndroidCatchLockTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(fleet, "acquire_device_locks", side_effect=lambda specs: acquire(specs, Path(directory))), \
                 patch.object(catch_rewards, "run_phone", side_effect=catch), \
+                patch.object(catch_rewards.display_sleep, "sleep_phone", AsyncMock()) as sleep_phone, \
                 patch.object(catch_rewards.android_memory, "free_memory_async", AsyncMock()) as free_memory:
             owner = asyncio.create_task(catch_rewards.run_android(named, args))
             try:
@@ -347,10 +394,112 @@ class AndroidCatchLockTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 release.set()
                 await owner
+            self.assertEqual(sleep_phone.await_count, 2)
             args.dry_run = True
             self.assertEqual(await catch_rewards.run_android(same_phone, args), 0)
             self.assertEqual(visits[-1], same_phone.label)
             self.assertEqual(free_memory.await_count, 2)
+            self.assertEqual(sleep_phone.await_count, 2)
+
+
+class DisplaySleepTests(unittest.IsolatedAsyncioTestCase):
+    async def test_android_no_sleep_leaves_display_on(self) -> None:
+        device = Mock(spec=excellent_throw_android.AndroidDevice, label="android-one", serial="test-serial")
+        args = catch_rewards.parse_args(["--no-sleep"])
+        with patch.object(catch_rewards.pokemon_fleet, "acquire_device_locks", return_value=unittest.mock.MagicMock()), \
+                patch.object(catch_rewards.android_memory, "free_memory_async", AsyncMock()), \
+                patch.object(catch_rewards, "run_phone", AsyncMock(return_value=0)), \
+                patch.object(catch_rewards.display_sleep, "sleep_phone", AsyncMock()) as sleep_phone:
+            self.assertEqual(await catch_rewards.run_android(device, args), 0)
+        sleep_phone.assert_not_awaited()
+
+    async def test_iphone_sleeps_display_using_active_session(self) -> None:
+        spec = catch_rewards.pokemon_fleet.DeviceSpec(
+            name="ios-one", platform="ios", enabled=True, config={"udid": "UDID-1"}, base_dir=Path(".")
+        )
+        phone = iphone()
+        phone.close = Mock()
+        with patch.object(catch_rewards.pokemon_fleet, "acquire_device_locks", return_value=unittest.mock.MagicMock()), \
+                patch.object(catch_rewards.catch_ios.IOSCatchPhone, "connect", return_value=phone), \
+                patch.object(catch_rewards, "run_phone", AsyncMock(return_value=0)), \
+                patch.object(catch_rewards.display_sleep, "screen_on", side_effect=[True, False]), \
+                patch.object(catch_rewards.display_sleep, "lock_display", AsyncMock()) as lock_display, \
+                patch.object(catch_rewards.display_sleep, "wait_until_off", AsyncMock()) as wait_off:
+            self.assertEqual(await catch_rewards.run_iphone(spec, catch_rewards.parse_args([])), 0)
+        lock_display.assert_awaited_once()
+        wait_off.assert_awaited_once_with(spec)
+        phone.close.assert_called_once()
+
+    async def test_iphone_no_sleep_and_dry_run_leave_display_alone(self) -> None:
+        spec = catch_rewards.pokemon_fleet.DeviceSpec(
+            name="ios-one", platform="ios", enabled=True, config={"udid": "UDID-1"}, base_dir=Path(".")
+        )
+        for flags in (["--no-sleep"], ["--dry-run"]):
+            phone = iphone()
+            phone.close = Mock()
+            with patch.object(catch_rewards.pokemon_fleet, "acquire_device_locks", return_value=unittest.mock.MagicMock()), \
+                    patch.object(catch_rewards.catch_ios.IOSCatchPhone, "connect", return_value=phone), \
+                    patch.object(catch_rewards, "run_phone", AsyncMock(return_value=0)), \
+                    patch.object(catch_rewards.display_sleep, "lock_display", AsyncMock()) as lock_display:
+                self.assertEqual(await catch_rewards.run_iphone(spec, catch_rewards.parse_args(flags)), 0)
+            lock_display.assert_not_awaited()
+            phone.close.assert_called_once()
+
+
+class DetectModeResearchAndMapTests(unittest.IsolatedAsyncioTestCase):
+    async def test_research_screen_without_visible_claims_enters_research_mode(self) -> None:
+        device = type("Phone", (), {"label": "fake-g", "viewport": (720, 1600)})()
+        args = catch_rewards.parse_args([])
+        self.assertEqual(args.throws, 20)
+        self.assertEqual(args.scrolls, 5)
+        with patch.object(catch_rewards.catch_awarded_android, "capture_frame", AsyncMock(return_value=(frame(), 0.0))), \
+                patch.object(catch_rewards.catch_awarded_android, "card_from_frame", return_value=None), \
+                patch.object(catch_rewards.claim_gopass, "read_pass_screen", return_value=None), \
+                patch.object(catch_rewards.claim_research_android, "claim_buttons", return_value=[]), \
+                patch.object(catch_rewards.claim_research_android, "on_research_image", return_value=True):
+            mode = await catch_rewards.detect_mode(device, args)
+        self.assertEqual(mode, "research")
+
+    async def test_map_screen_is_not_misread_as_encounter(self) -> None:
+        device = type("Phone", (), {"label": "fake-g", "viewport": (720, 1600)})()
+        args = catch_rewards.parse_args([])
+        with patch.object(catch_rewards.catch_awarded_android, "capture_frame", AsyncMock(return_value=(frame(), 0.0))), \
+                patch.object(catch_rewards.catch_awarded_android, "card_from_frame", return_value=None), \
+                patch.object(catch_rewards.claim_gopass, "read_pass_screen", return_value=None), \
+                patch.object(catch_rewards.claim_research_android, "claim_buttons", return_value=[]), \
+                patch.object(catch_rewards.claim_research_android, "on_research_image", return_value=False), \
+                patch.object(catch_rewards.claim_research_android, "plate_visible", return_value=False), \
+                patch.object(catch_rewards.gbl_home_recovery, "on_map", return_value=True), \
+                patch.object(catch_rewards.catch_awarded_android, "ball_visible", return_value=True), \
+                patch.object(catch_rewards, "DETECT_WINDOW", 0.0):
+            mode = await catch_rewards.detect_mode(device, args)
+        self.assertIsNone(mode)
+
+
+class BobbingBallTests(unittest.TestCase):
+    """A Great Ball bobbing forward was taken for a berry (SE, 22 Dec 2026)."""
+
+    def flick(self, readings):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest import mock
+        from sources import gbl_ios
+        ball = SimpleNamespace(center_x=187, center_y=608, radius=59)
+        device = SimpleNamespace(viewport={"width": 375, "height": 667}, name="se",
+                                 screenshot=mock.AsyncMock(return_value=object()),
+                                 trace_path=mock.AsyncMock())
+        with mock.patch.object(gbl_ios.excellent_throw_ios, "locate_throw_ball", return_value=ball), \
+                mock.patch.object(gbl_ios.excellent_throw_ios, "ball_in_hand", side_effect=readings), \
+                mock.patch.object(gbl_ios, "swap_to_ball", new=mock.AsyncMock()) as swap, \
+                mock.patch.object(gbl_ios, "HAND_RELOOK_GAP", 0), \
+                mock.patch.object(gbl_ios, "log"):
+            return asyncio.run(gbl_ios.throw_ball(device, object())), swap.await_count
+
+    def test_a_later_look_that_shows_the_ball_throws_it(self):
+        self.assertEqual(self.flick([False, False, True]), (True, 0))
+
+    def test_an_item_seen_every_time_is_swapped_back(self):
+        self.assertEqual(self.flick([False] * 5), (False, 1))
 
 
 if __name__ == "__main__":

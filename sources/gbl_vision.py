@@ -185,6 +185,9 @@ def ocr_paths() -> tuple[Path, Path]:
 
 
 def ensure_ocr_binary() -> Path:
+    bundled = config_paths.bundled_helper("gbl-vision-ocr")
+    if bundled is not None:
+        return bundled
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     binary, source = ocr_paths()
     if binary.is_file():
@@ -322,7 +325,7 @@ def recognize(image: Image.Image, crop: tuple[int, int, int, int] | None = None)
         left, top, right, bottom = crop
         source = source.crop((left, top, right, bottom))
     with tempfile.NamedTemporaryFile(suffix=".png") as handle:
-        source.save(handle.name)
+        source.save(handle.name, format="PNG", compress_level=1)
         output = _recognize_file(handle.name)
     boxes: list[OCRBox] = []
     for line in output.splitlines():
@@ -800,6 +803,44 @@ def reward_row_point(
 # battle header and half the menus, but only a wild Pokemon is captioned with
 # its CP in the middle of an otherwise empty screen.
 ENCOUNTER_PLATE = re.compile(r"\bcp ?\d+\b")
+# A reward or wild encounter above the trainer's cap (e.g. "Altaria / CP ???")
+# strips "?" in normalize(), so match it on raw text alongside numeric CP.
+ENCOUNTER_PLATE_UNKNOWN = re.compile(r"\bcp\s*\?+")
+
+# Android's Bluetooth Go Plus system dialog ("Pair with Pokemon GO Plus?").
+GOPLUS_PAIRING_MARKERS = ("go plus", "pokeball plus", "poke ball plus")
+
+
+def encounter_plate_text(text: str) -> bool:
+    """Whether OCR box text carries an encounter CP plate (`CP 1234` or `CP ???`)."""
+    return bool(
+        ENCOUNTER_PLATE.search(normalize(text))
+        or ENCOUNTER_PLATE_UNKNOWN.search(text.casefold())
+    )
+
+
+def pairing_cancel_box(boxes: Iterable[OCRBox]) -> OCRBox | None:
+    """The Cancel button on Android's Bluetooth Go Plus pairing dialog."""
+    box_list = list(boxes)
+    joined = " | ".join(normalize(box.text) for box in box_list)
+    if "pair with" not in joined:
+        return None
+    if not any(marker in joined for marker in GOPLUS_PAIRING_MARKERS):
+        return None
+    pairs = [box for box in box_list if normalize(box.text) == "pair"]
+    cancels = [box for box in box_list if normalize(box.text) == "cancel"]
+    if not pairs or not cancels:
+        return None
+    pair_box = pairs[0]
+    # A picker behind the modal also has CANCEL at the foot of the screen;
+    # choose the Cancel on the dialog's own button row beside Pair.
+    return min(
+        cancels,
+        key=lambda box: (
+            abs(box.center_y - pair_box.center_y),
+            abs(box.center_x - pair_box.center_x),
+        ),
+    )
 
 # Where that plate sits, as a fraction of screen height. Measured on the moto at
 # 720x1600: plate at y=562, so 0.35h, with room either side for taller layouts.
@@ -904,7 +945,7 @@ def encounter_plate(
         )
         if not (in_band or high):
             continue
-        if ENCOUNTER_PLATE.search(normalize(box.text)):
+        if encounter_plate_text(box.text):
             return box
     return None
 
@@ -926,12 +967,34 @@ def encounter_ball_count(
     return None
 
 
+def trainer_level_up_point(boxes: Iterable[OCRBox]) -> list[int] | None:
+    """CLAIM REWARDS on the trainer level-up page, or None when it is not up.
+
+    The page ("LEVEL 22", POKEMON CAUGHT / POKESTOPS VISITED / TOTAL KM
+    EXPLORED) arrives after a battle and has no OK: its only way off is CLAIM
+    REWARDS, low on the screen (OnePlus, 17 Dec: recovery pressed the catch
+    summary's OK slot on it until the GBL day gave up). Never SHARE.
+    """
+    boxes = list(boxes)
+    seen = " | ".join(labels(boxes))
+    stats = sum(word in seen for word in ("caught", "visited", "explored"))
+    if "level" not in labels(boxes) or stats < 2:
+        return None
+    for box in boxes:
+        if normalize(box.text) in {"claim rewards", "claim reward"}:
+            return [box.center_x, box.center_y]
+    return None
+
+
 def catch_summary_visible(boxes: Iterable[OCRBox]) -> bool:
     """Whether the post-catch XP summary card is on screen."""
     boxes = list(boxes)
     # A GBL card is never the catch summary, whatever its prose says. The
     # fallback OK point below is a blind tap, so it must not fire on one.
     if gbl_card_visible(boxes):
+        return False
+    # Nor is the trainer level-up page, which also says POKEMON CAUGHT.
+    if trainer_level_up_point(boxes) is not None:
         return False
     seen = " | ".join(labels(boxes))
     return "pokemon caught" in seen or ("total" in seen and "xp" in seen)
@@ -1019,6 +1082,36 @@ def _notice_button_point(image, boxes: Sequence[OCRBox]) -> list[int] | None:
     if len(best) < image.height * 0.02:
         return None
     return [x, (best[0] + best[-1]) // 2]
+
+
+# When an account in a Party Play session restarts or resumes, Pokemon GO draws
+# "Continue Party Play?" with REJOIN PARTY (green pill) and LEAVE PARTY below.
+# The account owner authorised REJOIN PARTY (see raid_scan_android.AUTHORISED_DISMISSALS);
+# LEAVE PARTY tears down the active Party Play session and must never be pressed.
+PARTY_PLAY_MARKERS = ("continue party play", "rejoin your party")
+
+
+def party_play_prompt_visible(boxes: Iterable[OCRBox]) -> bool:
+    """Whether the 'Continue Party Play?' prompt is covering the game."""
+    seen = " | ".join(labels(boxes))
+    if any(marker in seen for marker in PARTY_PLAY_MARKERS):
+        return True
+    box_labels = labels(boxes)
+    return "rejoin party" in box_labels and "leave party" in box_labels
+
+
+def party_play_rejoin_point(boxes: Iterable[OCRBox]) -> list[int] | None:
+    """The REJOIN PARTY button on 'Continue Party Play?', or None when absent.
+
+    Never falls back to a blind coordinate or to LEAVE PARTY.
+    """
+    boxes = list(boxes)
+    if not party_play_prompt_visible(boxes):
+        return None
+    for box in boxes:
+        if normalize(box.text) == "rejoin party":
+            return [box.center_x, box.center_y]
+    return None
 
 
 # The highest a real action label can sit, as a fraction of screen height.

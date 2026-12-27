@@ -25,7 +25,8 @@ class AlternateHandsetTests(unittest.IsolatedAsyncioTestCase):
         state.start()
         self.addCleanup(state.stop)
         self.fleet = pokemon_fleet.FleetConfig(Path("config"), {
-            n: SimpleNamespace(name=n) for n in ["primary", "alternate", "donor"]
+            n: SimpleNamespace(name=n, platform="ios" if n == "alternate" else "android")
+            for n in ["primary", "alternate", "donor"]
         })
 
     def test_prefers_primary_and_keeps_single_account_owner(self):
@@ -53,6 +54,7 @@ class AlternateHandsetTests(unittest.IsolatedAsyncioTestCase):
         async def spawn(*cmd, **kwargs):
             async def communicate(payload):
                 calls[cmd[-1]] = json.loads(payload)
+                return b"", None
             return SimpleNamespace(communicate=communicate, returncode=0)
         policy = SimpleNamespace(favorites=lambda n: {storage_review.STRICT:"query-for-"+n})
         with patch.object(storage_review, "load_policy", return_value=policy), \

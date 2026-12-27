@@ -543,6 +543,17 @@ OWNER_WAIT_PHRASES = (
 OWNER_RETRY_SECONDS = 45.0
 OWNER_WAIT_LIMIT_SECONDS = 30 * 60.0
 
+# A USB fault can take an iPhone off usbmuxd mid-run (the SE, 21 Dec 2026).
+# Appium then answers "Unknown device" at once, and every remaining step of the
+# day failed in seconds.  Wait for the cable, but only once per phone: when the
+# wait runs out, later steps in this process fail at once until it is back.
+USB_WAIT_LIMIT_SECONDS = 10 * 60.0
+_usb_wait_spent: set[str] = set()
+
+
+def usb_lost_error(exc: Exception | str) -> bool:
+    return "unknown device or simulator udid" in str(exc).lower()
+
 
 def is_wda_biometric_or_unlock_error(exc: Exception) -> bool:
     """Whether WebDriverAgent failed because the phone is waiting on its owner."""
@@ -647,7 +658,7 @@ def connect_with_retry(
     udid: str,
     name: str = "iPhone",
     interval: float = OWNER_RETRY_SECONDS,
-    wait_limit: float = OWNER_WAIT_LIMIT_SECONDS,
+    wait_limit: float | None = None,
 ) -> "T":
     """`connect_fn()`, tried again every `interval` while the phone waits on its owner.
 
@@ -661,9 +672,13 @@ def connect_with_retry(
     A locked or dark phone is waited out without launching WebDriverAgent at
     all, since a launch on one can only fail.
     """
+    if wait_limit is None:
+        # Read at call time: a Go Plus-only session shortens it (starter.run).
+        wait_limit = OWNER_WAIT_LIMIT_SECONDS
     deadline = time.monotonic() + wait_limit
     attempt = 0
     restarted_stale = False
+    usb_deadline: float | None = None
 
     def wait_or_give_up(reason: str, cause: Exception | None = None) -> None:
         if time.monotonic() + interval > deadline:
@@ -691,8 +706,25 @@ def connect_with_retry(
             wait_or_give_up("the phone is locked")
             continue
         try:
-            return connect_fn()
+            connected = connect_fn()
+            _usb_wait_spent.discard(udid)
+            return connected
         except Exception as exc:
+            if usb_lost_error(exc):
+                now = time.monotonic()
+                if usb_deadline is None:
+                    usb_deadline = min(deadline, now + USB_WAIT_LIMIT_SECONDS)
+                if udid in _usb_wait_spent or now + interval > usb_deadline:
+                    _usb_wait_spent.add(udid)
+                    raise
+                print(
+                    f"[{name}] dropped off USB; looking again in {int(interval)}s "
+                    f"(attempt {attempt}). Replug its cable -- the run carries on by itself.",
+                    flush=True,
+                )
+                time.sleep(interval)
+                continue
+            usb_deadline = None
             if stale_wda_error(exc) and not restarted_stale:
                 # A runner that lost its XCTest link (the SE, 23 Nov 2026:
                 # "previously found element ... not present in the current

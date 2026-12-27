@@ -281,16 +281,19 @@ def other_counts(here: set[str]) -> list[trade_plan.PhoneCounts]:
     for path in NEEDS_DIR.glob("counts-*.json"):
         texts[path.stem[len("counts-"):]] = path.read_text()
     from . import fleet_entrypoint
-    for config in fleet_entrypoint.machine_configs().values():
-        host = config.get("ssh_host")
-        if not isinstance(host, str) or not host:
+    machines = fleet_entrypoint.machine_configs()
+    local = fleet_entrypoint.local_machine(machines)
+    reader = (
+        "from sources.config_paths import state_dir; "
+        "parts = [p.read_text() for p in sorted((state_dir()/'trade').glob('counts-*.json'))]; "
+        "print('\\n%%%%\\n'.join(parts))"
+    )
+    for machine, config in machines.items():
+        if machine == local or machine in fleet_entrypoint.OFFLINE_HOSTS:
             continue
         try:
-            listing = subprocess.run(
-                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=25", host,
-                 "for f in ~/.local/state/pokemon-go-automation/trade/counts-*.json; do "
-                 "[ -f \"$f\" ] && cat \"$f\" && echo && echo '%%%%'; done"],
-                capture_output=True, text=True, timeout=60).stdout
+            command = fleet_entrypoint.remote_shell_command(machine, config, ["-c", reader])
+            listing = subprocess.run(command, capture_output=True, text=True, timeout=60).stdout
         except Exception:
             continue
         for chunk in listing.split("%%%%"):
@@ -411,7 +414,8 @@ async def trade_step(pair: Sequence[pokemon_fleet.DeviceSpec], args) -> Report:
 
                     await trade_local.trade_once(
                         a, b, names, terms, batch.give,
-                        allow_max_move_reset=donor_max_move, on_confirmed=confirmed,
+                        allow_max_move_reset=donor_max_move, allow_cosmetic_warning=donor_max_move,
+                        on_confirmed=confirmed,
                         daily_cap=None if ignore_history else args.trades,
                     )
                     made += 1

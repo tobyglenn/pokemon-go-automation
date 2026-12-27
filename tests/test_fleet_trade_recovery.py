@@ -139,6 +139,7 @@ def fake_vision() -> ExitStack:
     """Read the fake phones' scripted screens wherever the real vision runs."""
     stack = ExitStack()
     stack.enter_context(patch("sources.gbl_vision.recognize", return_value=[]))
+    stack.enter_context(patch("sources.trade_ios_android.size_record_card", return_value=False))
     stack.enter_context(
         patch(
             "sources.trade_ios_android.screen_metrics",
@@ -764,6 +765,30 @@ class PickerReselectTests(unittest.IsolatedAsyncioTestCase):
                 )
 
         self.assertEqual(elsewhere.taps, [])
+
+
+class SizeRecordCardTests(unittest.IsolatedAsyncioTestCase):
+    """13 Dec: an XXS Hoppip raised "New Size Record" over the oneplus's
+    post-trade card, the guard never saw the card, and a completed trade was
+    reported as an unverified confirmation."""
+
+    async def test_the_card_is_closed_and_the_post_trade_screen_accepted(self) -> None:
+        covered = FakeController("android-two", ["size_record", "post_trade"])
+        done = FakeController("ios-two", ["post_trade"])
+
+        with (
+            fake_vision(),
+            patch(
+                "sources.trade_ios_android.size_record_card",
+                side_effect=lambda image: image.screen == "size_record",
+            ),
+        ):
+            await pokemon_fleet.guard_trade_state(
+                [done, covered], "post_trade", "X_BTN", no_sleep
+            )
+
+        self.assertEqual(covered.taps, ["X_BTN"])
+        self.assertEqual(done.taps, [])
 
 
 class DailyTradingLimitTests(unittest.IsolatedAsyncioTestCase):

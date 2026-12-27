@@ -1083,6 +1083,25 @@ INCIDENTAL_NOTICES = {
 }
 
 
+def size_record_card(image: Any) -> bool:
+    """Whether a "New Size Record" card covers the lower half of the screen.
+
+    13 Dec: an XXS Hoppip arriving on the oneplus raised it over the
+    post-trade card. It hides the card's outer columns, so post_trade never
+    matched and the run stopped as an unverified confirmation. Its close
+    button sits where X_BTN does, and closing it leaves the post-trade card.
+    """
+    from . import gbl_vision
+
+    crop = (0, int(image.height * 0.55), image.width, int(image.height * 0.90))
+    try:
+        boxes = gbl_vision.recognize(image, crop)
+    except (gbl_vision.VisionOCRError, OSError):
+        return False
+    text = gbl_vision.normalize(" ".join(box.text for box in boxes))
+    return "size record" in text
+
+
 def incidental_notice(image: Any) -> str | None:
     """The name of a notice the game raised by itself, or None.
 

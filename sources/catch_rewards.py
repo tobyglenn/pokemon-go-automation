@@ -12,6 +12,7 @@ import asyncio
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from . import (
@@ -21,10 +22,12 @@ from . import (
     claim_gopass,
     claim_research_android,
     config_paths,
+    display_sleep,
     excellent_throw_android,
-    gbl_ios,
+    gbl_home_recovery,
     ios_wda_cleanup,
     pokemon_fleet,
+    starter_ios_session,
 )
 
 ARTIFACT_ROOT = config_paths.state_dir() / "catch"
@@ -57,12 +60,17 @@ async def detect_mode(device: Any, args: argparse.Namespace) -> str | None:
             return "pass"
         if await asyncio.to_thread(claim_research_android.claim_buttons, image, args.label):
             return "research"
+        if await asyncio.to_thread(claim_research_android.on_research_image, image):
+            return "research"
         if await asyncio.to_thread(claim_research_android.plate_visible, image):
             return "encounter"
         # A flying legendary carries the plate out of the read; the ball in
         # hand stays put.  android-three's Latios was left standing that way on
         # 6 Oct 2026 after a break-out outlasted the throw's result window.
-        if await asyncio.to_thread(catch_awarded_android.ball_visible, device, image):
+        if (
+            not await asyncio.to_thread(gbl_home_recovery.on_map, image)
+            and await asyncio.to_thread(catch_awarded_android.ball_visible, device, image)
+        ):
             return "encounter"
         if time.monotonic() >= deadline:
             return None
@@ -263,6 +271,24 @@ async def android_phones(
     return devices
 
 
+async def _sleep_android(spec: pokemon_fleet.DeviceSpec, label: str) -> None:
+    try:
+        await display_sleep.sleep_phone(spec)
+        print(f"[{label}] display: verified screen off", flush=True)
+    except Exception as exc:
+        print(f"[{label}] display: {exc}", flush=True)
+
+
+async def _sleep_iphone_session(spec: pokemon_fleet.DeviceSpec, phone: catch_ios.IOSCatchPhone) -> None:
+    try:
+        if await asyncio.to_thread(display_sleep.screen_on, spec) is not False:
+            await display_sleep.lock_display(spec, SimpleNamespace(device=phone.session))
+        await display_sleep.wait_until_off(spec)
+        print(f"[{spec.name}] display: verified screen off", flush=True)
+    except Exception as exc:
+        print(f"[{spec.name}] display: {exc}", flush=True)
+
+
 async def run_android(device: excellent_throw_android.AndroidDevice, args: argparse.Namespace) -> int:
     spec = pokemon_fleet.DeviceSpec(
         name=device.label,
@@ -271,27 +297,48 @@ async def run_android(device: excellent_throw_android.AndroidDevice, args: argpa
         config={"serial": device.serial},
         base_dir=config_paths.private_config_dir(),
     )
-    with pokemon_fleet.acquire_device_locks([spec]):
-        if not args.dry_run:
-            await android_memory.free_memory_async([device])
-        return await run_phone(device, args)
+    locked = False
+    cancelled = False
+    try:
+        with pokemon_fleet.acquire_device_locks([spec]):
+            locked = True
+            if not args.dry_run:
+                await android_memory.free_memory_async([device])
+            return await run_phone(device, args)
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    finally:
+        if locked and not cancelled and not args.dry_run and not getattr(args, "no_sleep", False):
+            await _sleep_android(spec, device.label)
 
 
 async def run_iphone(spec: pokemon_fleet.DeviceSpec, args: argparse.Namespace) -> int:
     udid = spec.identifier
     # The same lock every other iPhone command takes, so a GBL leg or a gift
     # run already driving this phone is left alone rather than fought over.
-    with gbl_ios.device_lock(udid):
+    # Taken through the fleet so a starter's own reservation lets it in: the plain
+    # file lock refused the SE's reward catch mid-starter (22 Dec 2026).
+    with pokemon_fleet.acquire_device_locks([spec]):
         phone = await asyncio.to_thread(catch_ios.IOSCatchPhone.connect, spec)
         normal = False
+        cancelled = False
         try:
             status = await run_phone(phone, args)
             normal = True
             return status
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            await asyncio.to_thread(phone.close)
-            if not normal:
-                await asyncio.to_thread(ios_wda_cleanup.stop_wda_runner, udid)
+            try:
+                if not cancelled and not args.dry_run and not getattr(args, "no_sleep", False):
+                    await _sleep_iphone_session(spec, phone)
+            finally:
+                await asyncio.to_thread(phone.close)
+                # A starter's shared session outlives this worker; its owner ends it.
+                if not normal and starter_ios_session.directory(udid) is None:
+                    await asyncio.to_thread(ios_wda_cleanup.stop_wda_runner, udid)
 
 
 async def run_all(args: argparse.Namespace) -> int:
@@ -328,18 +375,24 @@ async def run_all(args: argparse.Namespace) -> int:
 
 def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--devices", action="append", help="only these fleet device names or Android serials; repeat per phone")
+    parser.add_argument(
+        "--devices",
+        nargs="+",
+        action="extend",
+        default=None,
+        help="only these fleet device names or Android serials",
+    )
     parser.add_argument("--mode", choices=MODES, default="auto", help="auto reads each phone's screen (default); award, pass or research forces one; encounter catches each Pokemon you open by hand")
     parser.add_argument("--count", type=int, help="award queue, GO Pass or encounter mode: stop after this many caught per phone (default: until it empties)")
     parser.add_argument("--wait", type=float, default=25.0, help="seconds to wait for an encounter to be throwable")
     parser.add_argument("--card-wait", type=float, default=30.0, help="award queue: seconds to wait for the next award card")
     parser.add_argument("--queue-wait", type=float, default=300.0, help="award queue: once cards have been worked, seconds a late card is still waited for before the queue is called finished")
     parser.add_argument("--claim-wait", type=float, default=25.0, help="research: seconds to wait for one reward to resolve")
-    parser.add_argument("--throws", type=int, default=6, help="max balls at one encounter before moving on")
+    parser.add_argument("--throws", type=int, default=20, help="max balls at one encounter before moving on")
     parser.add_argument("--max-cards", type=int, default=60, help="award queue: hard cap on award cards worked per phone")
     parser.add_argument("--max-claims", type=int, default=40, help="research: hard cap on buttons pressed per phone")
     parser.add_argument("--max-failures", type=int, default=3, help="consecutive encounters or claims that did not finish before stopping")
-    parser.add_argument("--scrolls", type=int, default=3, help="research: screenfuls to look down before calling the list finished")
+    parser.add_argument("--scrolls", type=int, default=5, help="research: screenfuls to look down before calling the list finished")
     parser.add_argument("--label", default=claim_research_android.DEFAULT_LABEL, help="research: regex a button's own words must match")
     parser.add_argument("--berry", choices=("nanab", "pinap", "razz"), default=None, help="berry to feed encounters (default: pinap on GO Pass, nanab elsewhere; falls back to nanab if out)")
     parser.add_argument("--no-nanab", dest="nanab", action="store_false", help="throw without feeding any berry first")
@@ -349,6 +402,7 @@ def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--sol-every", type=int, default=3, help="--sol-tune: encounters between Sol reviews")
     parser.add_argument("--ring-hold", action="store_true", help="Android: hold the ball first to measure the catch circle (slow)")
     parser.add_argument("--dry-run", action="store_true", help="read the screen and report; send no touch")
+    parser.add_argument("--no-sleep", action="store_true", help="leave displays on when catching finishes")
     parser.add_argument("--artifacts", type=Path, default=ARTIFACT_ROOT, help="base artifact directory")
     parser.add_argument("--allow-empty", action="store_true", help="exit 0 when no phone is attached")
     args = parser.parse_args(arguments)

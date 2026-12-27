@@ -46,6 +46,7 @@ tapping at the map.
 
 from __future__ import annotations
 
+from . import goplus_schedule
 from . import config_paths
 from . import android_common
 from .android_common import find_display_id  # noqa: F401  re-exported for callers and tests
@@ -127,7 +128,13 @@ LEAGUE_EXIT_LIMIT_PLAYED = 9
 # already agreed with itself on the label, so a second is a second chooser pass,
 # not a second frame of the same one.
 LEAGUE_ABSENT_READS = 2
-POLL_GAP = 1.0          # between screen reads while walking the menus
+# A league card is pressed below the name OCR read, near the card's middle.
+# This season's two-line names ("Master League: Mega / Edition") put the first
+# line close to the card's top edge, and the razr ultra 2025 game ignores a
+# press there (2 Dec: 0 battles; Android's pointer trace showed the touch where
+# it was sent). 0.03h lower opened the party screen at once; cards are ~0.12h.
+LEAGUE_CARD_TAP_DROP = 0.03
+POLL_GAP = 1.0         # between screen reads while walking the menus
 # Header reads allowed for a swap to appear before it counts as refused. The
 # animation outlasts a single POLL_GAP, so one read reports false failures.
 SWITCH_VERIFY_READS = 4
@@ -1196,16 +1203,21 @@ async def wait(seconds: float, use_modifier: bool = True):
 
 
 async def screencap_raw(device: DeviceAsyncWrapper):
-    """Grabs the raw framebuffer via `adb exec-out screencap`.
+    """Grabs the screen via `adb exec-out screencap`.
 
     Returns (width, height, offset, data), or None if the screen can't be read.
-    Raw rather than PNG because nothing here needs Pillow, which the Android
-    side of requirements.txt does not carry.
+
+    The raw framebuffer is the fast path, but it is 4.6MB over the wire for a
+    720x1600 phone, and a marginal USB link cannot carry that: the transfer
+    comes back short, the phone drops off the bus, and the leg then reads
+    nothing at all. The moto-g lost the link that way on 21 Dec and played no
+    battles all day, every league read failing as "the list is still moving".
+    `capture_frame` falls back to the same screen as a PNG -- about half a
+    megabyte -- and keeps using it while the link stays sick.
     """
-    data = await android_common.capture_screen(
+    return await android_common.capture_frame(
         device, ADB_BINARY, SCREENCAP_TIMEOUT,
         lambda: log(device, '   Screen read timed out after', SCREENCAP_TIMEOUT, 's'))
-    return None if data is None else android_common.parse_framebuffer(data)
 
 
 async def screencap_band(device: DeviceAsyncWrapper, frame, y0: int, y1: int):
@@ -1247,8 +1259,31 @@ async def screencap_band(device: DeviceAsyncWrapper, frame, y0: int, y1: int):
     except OSError:
         return None
     if len(data) < count:
-        return None
+        return await png_band(device, y0, y1)
     return width, height, -y0 * width * 4, data
+
+
+async def png_band(device: DeviceAsyncWrapper, y0: int, y1: int):
+    """The same band, cut out of a PNG capture on this side of the wire.
+
+    A sick USB link cannot carry the raw band either -- the band is a slice
+    of the framebuffer, and the framebuffer is what will not fit -- so the
+    band is cut from a PNG frame instead. The frame it returns has the same
+    shape as the raw band, negative offset and all, so the callers cannot
+    tell the two apart.
+    """
+    full = await android_common.capture_frame(
+        device, ADB_BINARY, SCREENCAP_TIMEOUT)
+    if full is None:
+        return None
+    width, height, offset, pixels = full
+    y0 = max(0, min(height, y0))
+    y1 = max(y0, min(height, y1))
+    if y1 <= y0:
+        return None
+    image = Image.frombytes(
+        'RGBA', (width, height), pixels[offset:offset + width * height * 4])
+    return width, height, -y0 * width * 4, image.crop((0, y0, width, y1)).tobytes()
 
 
 async def read_screen(device: DeviceAsyncWrapper):
@@ -1874,7 +1909,9 @@ async def _settle_for(device: "DeviceAsyncWrapper", predicate, timeout: float = 
     deadline = asyncio.get_event_loop().time() + timeout
     frame = await read_screen(device)
     while True:
-        if await asyncio.to_thread(predicate, frame_image(frame)):
+        # A failed read says nothing about the screen; look again until the
+        # deadline (the moto-g's USB link dropped frames here, 21 Dec 2026).
+        if frame is not None and await asyncio.to_thread(predicate, frame_image(frame)):
             return True, frame
         if asyncio.get_event_loop().time() >= deadline:
             return False, frame
@@ -1996,6 +2033,20 @@ async def smart_screen_state(
         boxes = await asyncio.to_thread(gbl_vision.recognize, image)
         if gbl_vision.season_info_visible(boxes):
             return 'season_info', None, 'GBL season information', boxes
+        pairing_cancel = gbl_vision.pairing_cancel_box(boxes)
+        if pairing_cancel is not None:
+            return 'pairing_dialog', [pairing_cancel.center_x, pairing_cancel.center_y], 'cancel', boxes
+        # Start-up modals ('Stay Aware of Your Surroundings', 'Continue Party Play?')
+        # draw a white card over a green-teal backdrop. Left to shape detection,
+        # the safety warning reads as 'scroll_back' ("Completed-set reward is above
+        # the fold") and Party Play reads as an unconfirmed pill — both stalling
+        # legs after a crash/restart.
+        safety = gbl_vision.safety_notice_point(boxes, image)
+        if safety is not None:
+            return 'safety_notice', safety, 'ok', boxes
+        rejoin = gbl_vision.party_play_rejoin_point(boxes)
+        if rejoin is not None:
+            return 'party_play', rejoin, 'rejoin party', boxes
         if gbl_vision.catch_summary_visible(boxes):
             summary = gbl_vision.dismiss_point(boxes, image.width, image.height) or find_pill(frame)
             if summary is not None:
@@ -2138,7 +2189,7 @@ async def smart_screen_state(
                     max_y=max_y,
                 )
             if choice is not None:
-                return 'league', [choice.x, choice.y], choice.name, boxes
+                return 'league', [choice.x, choice.y + int(image.height * LEAGUE_CARD_TAP_DROP)], choice.name, boxes
         # OCR could read this screen and found no GBL action on it, so a button
         # shape here is a button belonging to something else. The colour tests
         # are deliberately broad -- the orange one matches the map's "+10,000
@@ -2417,16 +2468,18 @@ async def encounter_behind_battle(frame) -> str | None:
     top, bottom = gbl_vision.ENCOUNTER_PLATE_BAND
     crop = (0, int(image.height * top), image.width, int(image.height * bottom))
     boxes = await asyncio.to_thread(gbl_vision.recognize, image, crop)
-    if gbl_vision.encounter_plate(boxes, image.height) is not None:
-        return 'plate'
-    ball = excellent_throw_ios.locate_throw_ball(image, image.size)
-    if ball is None or ball.score < 0.55:
-        return None
+    is_plate = gbl_vision.encounter_plate(boxes, image.height, image.width) is not None
+    if not is_plate:
+        ball = excellent_throw_ios.locate_throw_ball(image, image.size)
+        if ball is None or ball.score < 0.55:
+            return None
     header = (0, 0, image.width, int(image.height * 0.15))
-    boxes = await asyncio.to_thread(gbl_vision.recognize, image, header)
-    if any(gbl_vision.ENCOUNTER_PLATE.search(gbl_vision.normalize(b.text)) for b in boxes):
+    header_boxes = await asyncio.to_thread(gbl_vision.recognize, image, header)
+    if any(gbl_vision.ENCOUNTER_PLATE.search(gbl_vision.normalize(b.text)) for b in header_boxes):
         return None
-    return 'ball'
+    if gbl_vision.battle_header_visible(header_boxes, image.width, image.height):
+        return None
+    return 'plate' if is_plate else 'ball'
 
 
 async def recognize_player(frame, names: tuple[str, ...]) -> str | None:
@@ -2900,6 +2953,24 @@ def low_result_disc_y(frame) -> int | None:
     return centre if flat / len(rows) >= 0.6 else None
 
 
+def _teal_backdrop(frame, sample_y, sample_rgb: tuple[int, int, int]) -> bool:
+    """Whether the sample row is a wide teal modal gradient rather than a disc.
+
+    Start-up cards ('Stay Aware of Your Surroundings', 'Continue Party Play?')
+    fill the whole bottom of the screen with a smooth green-teal gradient that
+    hits every pixel in the checkmark sample grid.  A real checkmark/close disc
+    is ~0.11w wide around 0.50w and differs sharply from both flanks outside it.
+    """
+    width, height, offset, data = frame
+    y = int(height * sample_y[len(sample_y) // 2])
+    left = pixel(width, offset, data, int(width * 0.32), y)
+    right = pixel(width, offset, data, int(width * 0.68), y)
+    return (
+        max(abs(a - b) for a, b in zip(left, sample_rgb)) <= 20
+        and max(abs(a - b) for a, b in zip(right, sample_rgb)) <= 20
+    )
+
+
 def teal_result_ready(
     frame, sample_x=TEAL_SAMPLE_X, sample_y=TEAL_SAMPLE_Y, low_disc: bool = False
 ) -> bool:
@@ -2919,15 +2990,18 @@ def teal_result_ready(
     width, height, offset, data = frame
     teal = 0
     total = 0
+    matched_rgb: tuple[int, int, int] | None = None
     for xf in sample_x:
         for yf in sample_y:
-            red, green, blue = pixel(
-                width, offset, data, int(width * xf), int(height * yf))
+            rgb = pixel(width, offset, data, int(width * xf), int(height * yf))
             total += 1
-            if result_teal((red, green, blue)):
+            if result_teal(rgb):
                 teal += 1
+                if matched_rgb is None:
+                    matched_rgb = rgb
     if teal / total >= TEAL_READY_FRACTION:
-        return True
+        if not (low_disc and matched_rgb is not None and _teal_backdrop(frame, sample_y, matched_rgb)):
+            return True
     return low_disc and low_result_disc_y(frame) is not None
 
 
@@ -3107,7 +3181,14 @@ ENCOUNTER_THROWS = 4            # Great Balls worth spending on a reward mon
 # re-enters it from the top every time it still sees the plate, which hands it a
 # fresh budget -- so "four Great Balls, not a morning" silently became both. The
 # SE hit this first; the same loop is here. Past this many, flee and never throw.
-ABANDONED_ENCOUNTER_LIMIT = 1
+# Fleeing does not forfeit a GBL reward: the COLLECT tile stays on the card
+# and pays the same encounter out again.  So `take_reward_encounter` reports a
+# flee through `outcome`, the count survives the trip back to the card, and once
+# it reaches the limit the leg stops ("Reward catch abandoned") -- the next set
+# cannot start until the reward is caught.  Before this, every flee reset the
+# count and the moto spent ~75 balls on one Regidrago (26 Nov).
+ABANDONED_ENCOUNTER_LIMIT = 3
+REWARD_ABANDONED_LINE = 'Reward catch abandoned'
 ENCOUNTER_READS = 24
 
 
@@ -3193,7 +3274,8 @@ async def throw_ball(
 
 
 async def take_reward_encounter(
-    device: DeviceAsyncWrapper, spend_balls: bool = True
+    device: DeviceAsyncWrapper, spend_balls: bool = True,
+    report: dict | None = None,
 ) -> bool:
     """Catch what a finished set pays out, and get back to the card behind it.
 
@@ -3224,7 +3306,7 @@ async def take_reward_encounter(
             log(device, f'  Back on the GBL card after {throws} throw(s)')
             return True
 
-        plate = gbl_vision.encounter_plate(boxes, image.height)
+        plate = gbl_vision.encounter_plate(boxes, image.height, image.width)
         # The map test has to come second: `on_map` is only "a pokeball is on
         # this picture", and an encounter has one at the bottom centre over the
         # same grass.  Tested first it named every reward catch a map, walked
@@ -3237,7 +3319,12 @@ async def take_reward_encounter(
             return True
 
         if plate is not None:
-            if throws >= ENCOUNTER_THROWS or not spend_balls:
+            # A reward is never fled while balls are being spent (user, 17 Dec
+            # 2026: "no fleeing from the encounter whenever we're in a reward
+            # of any sort; it just wastes time" -- the Samsung fled a Landorus
+            # after four balls and the card paid it out again). Only a caller
+            # that is closing up without throwing walks away.
+            if not spend_balls:
                 # BACK walks out of a wild encounter, so unlike the iOS side
                 # there is no coordinate to get wrong here. Returning instead
                 # just hands the plate back to the caller, which calls in again
@@ -3245,6 +3332,8 @@ async def take_reward_encounter(
                 reason = ('will not stay in the ball' if spend_balls
                           else 'was already given up on')
                 log(device, f'  {plate.text.strip()} {reason}; fleeing')
+                if report is not None:
+                    report['fled'] = True
                 await send_input(device, 'input keyevent KEYCODE_BACK')
                 await wait(MENU_SETTLE)
                 continue
@@ -3332,12 +3421,36 @@ async def recover_to_gbl(
             await tap(device, point)
             return
 
+    recovery_image = frame_image(frame)
+    # Start-up modals ('Stay Aware of Your Surroundings', 'Continue Party Play?')
+    # must be checked before the teal-button check below: their gradient backdrop
+    # is teal and used to trap recovery in endless empty-background taps.
+    point = gbl_vision.safety_notice_point(boxes, recovery_image)
+    if point is not None:
+        log(device, f'  Start-up safety warning; pressing OK at {point}')
+        await tap(device, point)
+        await wait(MENU_SETTLE)
+        return
+    rejoin = gbl_vision.party_play_rejoin_point(boxes)
+    if rejoin is not None:
+        log(device, f'  Continue Party Play? prompt; tapping REJOIN PARTY at {rejoin}')
+        await tap(device, rejoin)
+        await wait(MENU_SETTLE)
+        return
+    pairing_cancel = gbl_vision.pairing_cancel_box(boxes)
+    if pairing_cancel is not None:
+        point = [pairing_cancel.center_x, pairing_cancel.center_y]
+        log(device, f'  Pokemon GO Plus pairing dialog; tapping Cancel at {point}')
+        await tap(device, point)
+        await wait(MENU_SETTLE)
+        return
+
     if teal_result_ready(frame, low_disc=True):
         result_boxes = boxes
         if not result_boxes:
             try:
                 result_boxes = await asyncio.to_thread(
-                    gbl_vision.recognize, frame_image(frame)
+                    gbl_vision.recognize, recovery_image
                 )
             except gbl_vision.VisionOCRError:
                 result_boxes = []
@@ -3354,7 +3467,13 @@ async def recover_to_gbl(
     # luck: it cannot tell the map from the menu, so it presses the pokeball on
     # a menu that is already open and closes it again.  When either screen is
     # actually detected, walk them in order and check each one.
-    recovery_image = frame_image(frame)
+    level_up = gbl_vision.trainer_level_up_point(boxes)
+    if level_up is not None:
+        log(device, f'  Trainer level-up page; pressing CLAIM REWARDS at {level_up}')
+        await tap(device, level_up)
+        await wait(MENU_SETTLE)
+        return
+
     if gbl_vision.catch_summary_visible(boxes):
         summary = gbl_vision.dismiss_point(boxes, frame[0], frame[1]) or find_pill(frame)
         if summary is not None:
@@ -3371,7 +3490,7 @@ async def recover_to_gbl(
             await wait(MENU_SETTLE)
             return
 
-    if gbl_vision.encounter_plate(boxes, recovery_image.height) is not None:
+    if gbl_vision.encounter_plate(boxes, recovery_image.height, recovery_image.width) is not None:
         # An encounter carries a pokeball at the bottom centre, so `on_map`
         # below says yes to one and the walk home taps the throw ball instead
         # of the menu.  BACK is the one press that leaves a wild encounter, and
@@ -3384,15 +3503,6 @@ async def recover_to_gbl(
     if gbl_home_recovery.main_menu_open(recovery_image) \
             or gbl_home_recovery.on_map(recovery_image):
         await walk_home_to_gbl(device, frame)
-        return
-
-    # A game that has just started sits behind its safety warning, and no
-    # amount of waiting or tapping elsewhere moves it.
-    point = gbl_vision.safety_notice_point(boxes, recovery_image)
-    if point is not None:
-        log(device, f'  Start-up safety warning; pressing OK at {point}')
-        await tap(device, point)
-        await wait(MENU_SETTLE)
         return
 
     # Nothing on this screen belongs to the game, which is worth asking Android
@@ -3653,10 +3763,19 @@ def challenge_expired(boxes: list[gbl_vision.OCRBox]) -> bool:
 async def picker_snapshot(
     device: DeviceAsyncWrapper,
 ) -> tuple[tuple[int, int, int, bytes], list[gbl_vision.OCRBox]]:
-    frame = await read_screen(device)
-    if frame is None:
-        raise AutoGBLError("Could not read the party picker")
-    boxes = await asyncio.to_thread(gbl_vision.recognize, frame_image(frame))
+    for _attempt in range(2):
+        frame = await read_screen(device)
+        if frame is None:
+            raise AutoGBLError("Could not read the party picker")
+        boxes = await asyncio.to_thread(gbl_vision.recognize, frame_image(frame))
+        pairing_cancel = gbl_vision.pairing_cancel_box(boxes)
+        if pairing_cancel is not None:
+            point = [pairing_cancel.center_x, pairing_cancel.center_y]
+            log(device, f"  Pokemon GO Plus pairing dialog over picker; tapping Cancel at {point}")
+            await tap(device, point)
+            await wait(MENU_SETTLE, use_modifier=False)
+            continue
+        break
     if not picker_screen(boxes):
         if TRACE_DIR is not None:
             save_trace(device, frame, "picker-guard-failed", None)
@@ -4296,6 +4415,32 @@ async def play_device(
         # What they share is that the phone is no longer in the battle flow, and
         # the day's remaining battles are lost unless it can get back, so both
         # go through the same bounded recovery instead of stopping the run.
+        if state == 'pairing_dialog' and point is not None:
+            log(device, f'  Pokemon GO Plus pairing dialog; tapping Cancel at {point}')
+            await tap(device, point)
+            await wait(MENU_SETTLE)
+            continue
+        if state in ('safety_notice', 'party_play') and point is not None:
+            if attacking:
+                played += 1
+                interrupted += 1
+                log(device, f'Battle {played}/{count} over (interrupted)')
+                attacking = False
+                if played >= count:
+                    break
+            armed = False
+            saw_league = False
+            saw_result = False
+            reward_scrolls = 0
+            unknown = 0
+            stray = 0
+            if state == 'safety_notice':
+                log(device, f'  Start-up safety warning; pressing OK at {point}')
+            else:
+                log(device, f'  Continue Party Play? prompt; tapping REJOIN PARTY at {point}')
+            await tap(device, point)
+            await wait(MENU_SETTLE)
+            continue
         if state == 'season_info':
             stray += 1
             if stray >= STRAY_LIMIT:
@@ -4525,6 +4670,9 @@ async def play_device(
                     if menu_boxes
                     else party_screen(frame, point)
                 )
+                if on_party and goplus_schedule.worker_due():
+                    log(device, goplus_schedule.CHECKPOINT)
+                    break
                 if on_party and not party_preparation_attempted:
                     party_preparation_attempted = True
                     prepared = await prepare_best_party(
@@ -4708,16 +4856,16 @@ async def play_device(
         # armed, and a test phone then "started" a battle on a reward Rufflet and
         # fast-attacked its Ultra Ball.  No battlefield carries the plate.
         if not attacking and menu_boxes \
-                and (gbl_vision.encounter_plate(menu_boxes, frame[1]) is not None
+                and (gbl_vision.encounter_plate(menu_boxes, frame[1], frame[0]) is not None
                      or gbl_vision.pokemon_page_visible(menu_boxes)):
             armed = False
-            if await take_reward_encounter(
-                    device, spend_balls=abandoned < ABANDONED_ENCOUNTER_LIMIT):
+            outcome: dict = {}
+            # Keep throwing until it is caught: never flee a reward.
+            returned = await take_reward_encounter(device, report=outcome)
+            if returned:
                 unknown = 0
                 abandoned = 0
                 await wait(MENU_SETTLE)
-            else:
-                abandoned += 1
             continue
 
         # The shield prompt is the one battlefield screen that names itself, and
@@ -4737,11 +4885,50 @@ async def play_device(
             await wait(POLL_GAP, use_modifier=False)
             continue
 
+        if not armed and not attacking \
+                and not gbl_vision.gbl_card_visible(menu_boxes) \
+                and not picker_screen(menu_boxes) \
+                and not picker_body_screen(menu_boxes):
+            header_live = gbl_vision.battle_header_visible(menu_boxes, frame[0], frame[1])
+            if not header_live and unknown >= 1:
+                header_image = frame_image(frame)
+                if not gbl_home_recovery.on_map(header_image) \
+                        and not gbl_home_recovery.main_menu_open(header_image):
+                    header_crop = (0, 0, frame[0], int(frame[1] * gbl_vision.BATTLE_HEADER_BOTTOM))
+                    try:
+                        header_boxes = await asyncio.to_thread(
+                            gbl_vision.recognize, header_image, header_crop
+                        )
+                    except gbl_vision.VisionOCRError:
+                        header_boxes = []
+                    header_live = gbl_vision.battle_header_visible(
+                        header_boxes, frame[0], frame[1]
+                    )
+            if header_live:
+                log(device, '  Battle header visible: this is a battlefield, arming the loop')
+                armed = True
+                unknown = 0
+                await wait(POLL_GAP, use_modifier=False)
+                continue
+
         if not armed:
             unknown += 1
             if unknown >= UNKNOWN_LIMIT:
                 shot = save_unknown_frame(device, frame)
                 where = f' (frame: {shot})' if shot else ''
+                if not game_restarted:
+                    # 4 Dec: the moto opened BATTLE onto a hub whose cards never
+                    # drew, ran the whole ladder, stopped, and the next leg found
+                    # the same blank hub -- two empty legs, so gbl_day gave up at
+                    # 7 battles and the starter switched the screen off.  The
+                    # cold start that rescues the off-flow branch above lands on
+                    # the map, which the walk back to GBL knows.
+                    log(device, f'  Unrecognised screen for {unknown} reads{where}; '
+                        'restarting Pokemon GO')
+                    game_restarted = True
+                    unknown = 0
+                    await restart_game(device)
+                    continue
                 log(device, f'  Unrecognised screen for {unknown} reads; stopping without tapping{where}')
                 break
             # The map is the screen a punted run lands on, and it is worth
@@ -4758,6 +4945,12 @@ async def play_device(
             if safety is not None:
                 log(device, f'  Start-up safety warning; pressing OK at {safety}')
                 await tap(device, safety)
+                await wait(MENU_SETTLE)
+                continue
+            rejoin = gbl_vision.party_play_rejoin_point(menu_boxes)
+            if rejoin is not None:
+                log(device, f'  Continue Party Play? prompt; tapping REJOIN PARTY at {rejoin}')
+                await tap(device, rejoin)
                 await wait(MENU_SETTLE)
                 continue
             if gbl_home_recovery.main_menu_open(unknown_image) \

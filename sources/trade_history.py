@@ -105,11 +105,27 @@ def _pending_action(action, names, intent=None, *, directory=None):
 
 def _peer_pending(host, config, action, names, intent):
     from . import fleet_entrypoint
+    if host in fleet_entrypoint.OFFLINE_HOSTS:
+        return
     request = {"action": action, "names": names, "intent": intent}
     try:
         command = fleet_entrypoint.remote_shell_command(host, config, ["-m", "sources.trade_history", "--pending"])
-        result = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True,
-                                timeout=20, check=False)
+        # Room for a sleeping peer to wake (ssh connect timeout plus a margin).
+        limit = fleet_entrypoint.connect_timeout(host, config) + 30
+        try:
+            result = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True,
+                                    timeout=limit, check=False)
+        except subprocess.TimeoutExpired as exc:
+            def text(value):
+                return value.decode(errors="replace") if isinstance(value, bytes) else (value or "")
+            if not text(exc.stdout).strip() and fleet_entrypoint.ssh_never_connected(
+                    255, text(exc.stderr).splitlines()):
+                fleet_entrypoint.mark_offline(host)
+                return
+            raise
+        if fleet_entrypoint.ssh_never_connected(result.returncode, result.stderr.splitlines()):
+            fleet_entrypoint.mark_offline(host)
+            return
         if result.returncode:
             raise ConfirmationStateError(result.stderr.strip() or f"worker exited {result.returncode}")
         reply = json.loads(result.stdout)
